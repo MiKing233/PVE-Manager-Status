@@ -748,8 +748,15 @@ for x in {0..9}; do
                         unknown: '未知'
                     };
 
+                    const icons = {
+                        good: 'fa-check-circle good',
+                        warning: 'fa-exclamation-circle warning',
+                        critical: 'fa-times-circle critical',
+                        unknown: 'fa-question-circle faded'
+                    };
+
                     const status = labels[health.state];
-                    const icon = Proxmox.Utils.get_health_icon(health.state, true).split(' ').pop();
+                    const icon = icons[health.state];
                     const details = [];
 
                     if (health.warnings.length === 1) {
@@ -803,15 +810,10 @@ for x in {0..9}; do
                         tip.push('部分健康数据未能成功获取。');
                     }
 
-                    const darkTheme = document.querySelector('link[rel="stylesheet"][href*="/theme-proxmox-dark.css"]');
-                    const isDark = darkTheme && !darkTheme.disabled &&
-                        (!darkTheme.media || window.matchMedia(darkTheme.media).matches);
-                    const infoIcon = isDark ? 'fa fa-info-circle faded' : 'fa fa-info-circle';
-
                     return '<span style="display:inline-block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; vertical-align:bottom;">状态: <span style="cursor:help;" data-qtip="' +
                         Ext.String.htmlEncode(tip.join('<br>')) + '">' + colorizeSsdHealth(status, health.state) +
-                        ' <i class="fa ' + icon + '" style="color:' + getSsdHealthColor(health.state) + ';"></i> | ' +
-                        details.join(' | ') + ' <i class="' + infoIcon + '"></i></span></span>';
+                        ' <i class="fa ' + icon + '"></i> | ' +
+                        details.join(' | ') + ' <i class="fa fa-info-circle info-blue"></i></span></span>';
                 }
                 function colorizeSsdLife(life) {
                     const color = getSsdLifeColor(life);
@@ -1310,22 +1312,22 @@ cat > "$tmpf3" << 'EOF'
 
                 if (!/^v\d+\.\d+\.\d+$/.test(version)) return '版本信息不可用';
                 if (state.error) {
-                    return '⛔ <span style="color:var(--pve-manager-status-high); font-weight:bold;">检查更新失败</span>' + versionText;
+                    return '<i class="fa fa-fw fa-lg fa-times-circle critical"></i><span style="color:var(--pve-manager-status-high); font-weight:bold;">检查更新失败</span>' + versionText;
                 }
-                if (!state.latest) return '🔍 检查更新中...' + versionText;
+                if (!state.latest) return '<i class="fa fa-fw fa-lg fa-refresh fa-spin"></i>检查更新中...' + versionText;
 
                 const current = version.slice(1).split('.').map(Number);
                 const latest = state.latest.slice(1).split('.').map(Number);
                 for (let i = 0; i < 3; i++) {
                     if (current[i] < latest[i]) {
                         const url = 'https://github.com/MiKing233/PVE-Manager-Status/releases/tag/' + state.latest;
-                        return '⚠️ <a href="' + url + '" target="_blank" rel="noopener noreferrer" style="color:var(--pve-manager-status-medium); font-weight:bold;">新版更新可用</a>' + versionText;
+                        return '<i class="fa fa-fw fa-lg fa-exclamation-circle warning"></i><a href="' + url + '" target="_blank" rel="noopener noreferrer" style="color:var(--pve-manager-status-medium); font-weight:bold;">新版更新可用</a>' + versionText;
                     }
                     if (current[i] > latest[i]) {
-                        return '🛠️ <span style="color:var(--pve-manager-status-medium); font-weight:bold;">开发预览版本</span>' + versionText;
+                        return '<i class="fa fa-fw fa-lg fa-question-circle faded"></i><span style="color:var(--pve-manager-status-unknown); font-weight:bold;">开发预览版本</span>' + versionText;
                     }
                 }
-                return '✅ <span style="color:var(--pve-manager-status-low); font-weight:bold;">已是最新版本</span>' + versionText;
+                return '<i class="fa fa-fw fa-lg fa-check-circle good"></i><span style="color:var(--pve-manager-status-low); font-weight:bold;">已是最新版本</span>' + versionText;
             },
         });
 EOF
