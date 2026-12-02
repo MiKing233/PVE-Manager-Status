@@ -303,7 +303,7 @@ for x in {0..9}; do
         if [ -b "$dev" ]; then
             cat >> "$tmpf1" << EOF
 
-        my \$nvme${x}_info = \`sudo smartctl -a $dev | grep -E "Model Number|Serial Number|Firmware Version|NVMe Version|(?=Total|Namespace)[^:]+Capacity|Temperature:|Available Spare:|Percentage|Data Unit|Power Cycles|Power On Hours|Unsafe Shutdowns|Integrity Errors"\`;
+        my \$nvme${x}_info = \`sudo smartctl -a $dev | grep -E "Model Number|Serial Number|Firmware Version|NVMe Version|(Total|Namespace)[^:]+Capacity|Temperature:|Available Spare:|Available Spare Threshold:|Percentage|Data Unit|Power Cycles|Power On Hours|Unsafe Shutdowns|Integrity Errors|Critical Warning:|Error Information Log Entries:"\`;
         my \$nvme${x}_io = \`sudo iostat -d -x -k 1 1 | grep -E "^${dev##*/}"\`;
         my \$nvme${x}_pcie = '';
         if (open my \$speed_fh, '<', '/sys/class/nvme/nvme${x}/device/current_link_speed') {
@@ -664,9 +664,154 @@ for x in {0..9}; do
                     if (lifeNum < 80) return 'var(--pve-manager-status-medium)';
                     return 'var(--pve-manager-status-low)';
                 }
-                function colorizeSsdModel(model, life) {
-                    const color = getSsdLifeColor(life);
-                    return \`型号: <span style="color:\${color}; font-weight:bold;">\${model}</span>\`;
+                function getSsdHealthColor(state) {
+                    const colors = {
+                        good: 'var(--pve-manager-status-low)',
+                        warning: 'var(--pve-manager-status-medium)',
+                        critical: 'var(--pve-manager-status-high)',
+                        unknown: 'var(--pve-manager-status-unknown)'
+                    };
+                    return colors[state];
+                }
+
+                function colorizeSsdHealth(text, state) {
+                    return '<span style="color:' + getSsdHealthColor(state) + '; font-weight:bold;">' +
+                        Ext.String.htmlEncode(String(text)) + '</span>';
+                }
+
+                function colorizeSsdModel(model, state) {
+                    return '型号: ' + colorizeSsdHealth(model, state);
+                }
+
+                function getSsdHealth(nvme) {
+                    function readCount(values) {
+                        const value = (values?.[0] ?? '').trim();
+                        if (!/^(?:[0-9]+|[0-9]{1,3}(?:[ ,][0-9]{3})+)$/.test(value)) return null;
+                        return value.replace(/[ ,]/g, '').replace(/^0+(?=[0-9])/, '');
+                    }
+
+                    function readPercent(values) {
+                        const value = (values?.[0] ?? '').trim();
+                        return /^[0-9]{1,3}%$/.test(value) && parseInt(value, 10) <= 100 ? value : null;
+                    }
+
+                    const raw = (nvme.Critical_Warnings?.[0] ?? '').trim();
+                    const mask = /^0x[0-9a-f]{1,2}$/i.test(raw) ? parseInt(raw, 16) : null;
+                    const hex = mask === null ? '无法获取' : '0x' + mask.toString(16).toUpperCase().padStart(2, '0');
+
+                    const media = readCount(nvme.Integrity_Errors);
+                    const errors = readCount(nvme.Error_Log_Entries);
+                    const spare = readPercent(nvme.Available_Spares);
+                    const threshold = readPercent(nvme.Available_Spare_Thresholds);
+
+                    const version = (nvme.NVMe_Versions?.[0] ?? '').match(/^([0-9]+)\.([0-9]+)/);
+                    const ipsSupported = version && (Number(version[1]) > 2 || (Number(version[1]) === 2 && Number(version[2]) >= 3));
+
+                    const definitions = [
+                        [0x01, 'critical', '备用空间不足', '可用备用空间低于设备设定的阈值'],
+                        [0x02, 'warning', '硬盘温度异常', '硬盘温度超出设定的正常温度范围'],
+                        [0x04, 'critical', '可靠性下降', '设备因介质错误或内部错误等因素导致可靠性下降'],
+                        [0x08, 'critical', '介质只读', '存储介质已进入只读模式'],
+                        [0x10, 'critical', '易失性内存备援故障', '用于保护易失性内存数据的备援装置发生故障'],
+                        [0x20, 'critical', '持久性内存区域异常', '持久性内存区域已进入只读状态或可靠性下降'],
+                        ipsSupported
+                            ? [0x40, 'critical', '控制器配置状态不确定', '配置变更失败且无法恢复先前配置']
+                            : [0x40, 'warning', '未知警告位', '无法根据当前 NVMe 协议版本确定该警告位的含义'],
+                        [0x80, 'warning', '未知警告位', '检测到尚未定义的保留警告位']
+                    ];
+
+                    const warnings = mask === null ? [] : definitions.filter(w => (mask & w[0]) !== 0);
+                    const warningState = warnings.some(w => w[1] === 'critical') ? 'critical'
+                        : warnings.length > 0 ? 'warning'
+                        : mask === null ? 'unknown' : 'good';
+
+                    const hasMedia = media !== null && media !== '0';
+                    const hasErrors = errors !== null && errors !== '0';
+                    const incomplete = mask === null || media === null || errors === null;
+
+                    const state = hasMedia || warningState === 'critical' ? 'critical'
+                        : hasErrors || warningState === 'warning' ? 'warning'
+                        : incomplete ? 'unknown' : 'good';
+
+                    return {
+                        state, warningState, warnings, hex,
+                        media, errors, spare, threshold,
+                        hasMedia, hasErrors, incomplete
+                    };
+                }
+
+                function renderSsdHealth(health) {
+                    const labels = {
+                        good: '最佳',
+                        warning: '警告',
+                        critical: '严重',
+                        unknown: '未知'
+                    };
+
+                    const status = labels[health.state];
+                    const icon = Proxmox.Utils.get_health_icon(health.state, true).split(' ').pop();
+                    const details = [];
+
+                    if (health.warnings.length === 1) {
+                        details.push(colorizeSsdHealth(health.warnings[0][2], health.warningState));
+                    } else if (health.warnings.length > 1) {
+                        details.push(colorizeSsdHealth('健康警告: ' + health.warnings.length + '项 (' + health.hex + ')', health.warningState));
+                    }
+
+                    if (health.hasMedia) {
+                        details.push('介质错误: ' + colorizeSsdHealth(health.media + '次', 'critical'));
+                    }
+                    if (health.hasErrors) {
+                        details.push('错误日志: ' + colorizeSsdHealth(health.errors + '条', 'warning'));
+                    }
+                    if (health.incomplete) {
+                        details.push(colorizeSsdHealth('健康数据不完整', 'unknown'));
+                    }
+                    if (details.length === 0) {
+                        details.push(colorizeSsdHealth('未检测到异常', 'good'));
+                    }
+
+                    const tip = [
+                        '<b>NVMe 健康状态详情</b>',
+                        '状态: ' + colorizeSsdHealth(status, health.state),
+                        '健康警告: ' + colorizeSsdHealth(health.hex, health.warningState)
+                    ];
+
+                    if (health.warningState === 'good') {
+                        tip.push(colorizeSsdHealth('未检测到异常警告', 'good'));
+                    }
+
+                    for (const [bit, state, label, description] of health.warnings) {
+                        tip.push(colorizeSsdHealth('0x' + bit.toString(16).toUpperCase().padStart(2, '0') + ' - ' + label, state));
+                        tip.push(Ext.String.htmlEncode(description));
+                    }
+
+                    const spareState = health.spare === null ? 'unknown'
+                        : health.warnings.some(w => w[0] === 0x01) ? 'critical' : 'good';
+
+                    tip.push(
+                        '可用备用空间: ' + colorizeSsdHealth(health.spare ?? '无法获取', spareState),
+                        '备用空间阈值: ' + Ext.String.htmlEncode(health.threshold ?? '无法获取'),
+                        '错误日志条目: ' + colorizeSsdHealth(health.errors === null ? '无法获取' : health.errors + '条', health.errors === null ? 'unknown' : health.hasErrors ? 'warning' : 'good'),
+                        '介质与数据完整性错误: ' + colorizeSsdHealth(health.media === null ? '无法获取' : health.media + '次', health.media === null ? 'unknown' : health.hasMedia ? 'critical' : 'good')
+                    );
+
+                    if (health.hasMedia || health.hasErrors) {
+                        tip.push('错误计数为历史累计值，不代表当前仍在发生错误。');
+                    }
+                    if (health.incomplete) {
+                        tip.push('部分健康数据未能成功获取。');
+                    }
+
+                    const darkTheme = document.querySelector('link[rel="stylesheet"][href*="/theme-proxmox-dark.css"]');
+                    const isDark = darkTheme && !darkTheme.disabled &&
+                        (!darkTheme.media || window.matchMedia(darkTheme.media).matches);
+                    const infoIcon = isDark ? 'fa fa-info-circle faded' : 'fa fa-info-circle';
+
+                    return '<span style="display:inline-block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; vertical-align:bottom;">状态: <span style="cursor:help;" data-qtip="' +
+                        Ext.String.htmlEncode(tip.join('<br>')) + '">' + colorizeSsdHealth(status, health.state) +
+                        ' <i class="fa ' + icon + '" style="color:' + getSsdHealthColor(health.state) + ';"></i> | ' +
+                        details.join(' | ') + ' <i class="' + infoIcon + '"></i></span></span>';
                 }
                 function colorizeSsdLife(life) {
                     const color = getSsdLifeColor(life);
@@ -696,15 +841,15 @@ for x in {0..9}; do
                     if (latencyNum < 1) return \`<span style="color:var(--pve-manager-status-low); font-weight:bold;">\${latency}ms</span>\`;
                     return \`<span style="color:var(--pve-manager-status-medium); font-weight:bold;">\${latency}ms</span>\`;
                 }
-                if (value.length > 0) {
+                if (typeof value === 'string' && value.length > 0) {
                     value = value.replace(/Â/g, '');
                     let data = [];
                     let nvmeNumber = -1;
 
-                    let nvmes = value.matchAll(/(^(?:Model|Total|Temperature:|Available Spare:|Percentage|Data|Power|Unsafe|Integrity Errors|nvme)[\s\S]*)+/gm);
-                    
+                    let nvmes = value.matchAll(/(^(?:Model|Serial Number:|Firmware Version:|NVMe Version:|PCIe Link:|Total|Namespace|Temperature:|Available Spare:|Available Spare Threshold:|Percentage|Data|Power|Unsafe|Critical Warning:|Media and Data Integrity Errors:|Error Information Log Entries:|nvme)[\s\S]*)+/gm);
+
                     for (const nvme of nvmes) {
-                        if (/Model Number:/.test(nvme[1])) {
+                        if (nvmeNumber === -1 || /Model Number:/.test(nvme[1])) {
                             nvmeNumber++; 
                             data[nvmeNumber] = {
                                 Models: [],
@@ -712,10 +857,13 @@ for x in {0..9}; do
                                 NVMe_Versions: [],
                                 Serials: [],
                                 Firmwares: [],
+                                Critical_Warnings: [],
                                 Integrity_Errors: [],
+                                Error_Log_Entries: [],
                                 Capacitys: [],
                                 Temperatures: [],
                                 Available_Spares: [],
+                                Available_Spare_Thresholds: [],
                                 Useds: [],
                                 Reads: [],
                                 Writtens: [],
@@ -730,8 +878,6 @@ for x in {0..9}; do
                                 utils: []
                             };
                         }
-
-                        if (nvmeNumber === -1) continue;
 
                         let Models = nvme[1].matchAll(/^Model Number: *([ \S]*)$/gm);
                         for (const Model of Models) {
@@ -758,13 +904,24 @@ for x in {0..9}; do
                             data[nvmeNumber]['Firmwares'].push(Firmware[1].trim());
                         }
 
+                        let Critical_Warnings = nvme[1].matchAll(/^Critical Warning: *(.*)$/gm);
+                        for (const Critical_Warning of Critical_Warnings) {
+                            data[nvmeNumber]['Critical_Warnings'].push(Critical_Warning[1].trim());
+                        }
+
                         let Integrity_Errors = nvme[1].matchAll(/^Media and Data Integrity Errors: *([ \S]*)$/gm);
                         for (const Integrity_Error of Integrity_Errors) {
                             data[nvmeNumber]['Integrity_Errors'].push(Integrity_Error[1]);
                         }
 
-                        let Capacitys = nvme[1].matchAll(/^(?=Total|Namespace)[^:]+Capacity:[^\[]*\[([ \S]*)\]$/gm);
-                        for (const Capacity of Capacitys) {
+                        let Error_Log_Entries = nvme[1].matchAll(/^Error Information Log Entries: *(.*)$/gm);
+                        for (const Error_Log_Entry of Error_Log_Entries) {
+                            data[nvmeNumber]['Error_Log_Entries'].push(Error_Log_Entry[1].trim());
+                        }
+
+                        const Capacity = nvme[1].match(/^Total[^:]+Capacity:[^\[]*\[([ \S]*)\]$/m)
+                            || nvme[1].match(/^Namespace[^:]+Capacity:[^\[]*\[([ \S]*)\]$/m);
+                        if (Capacity) {
                             data[nvmeNumber]['Capacitys'].push(Capacity[1]);
                         }
 
@@ -776,6 +933,11 @@ for x in {0..9}; do
                         let Available_Spares = nvme[1].matchAll(/^Available Spare: *([\d]*%)[ \S]*$/gm);
                         for (const Available_Spare of Available_Spares) {
                             data[nvmeNumber]['Available_Spares'].push(Available_Spare[1]);
+                        }
+
+                        let Available_Spare_Thresholds = nvme[1].matchAll(/^Available Spare Threshold: *(.*)$/gm);
+                        for (const Available_Spare_Threshold of Available_Spare_Thresholds) {
+                            data[nvmeNumber]['Available_Spare_Thresholds'].push(Available_Spare_Threshold[1].trim());
                         }
 
                         let Useds = nvme[1].matchAll(/^Percentage Used: *([ \S]*)%$/gm);
@@ -826,24 +988,10 @@ for x in {0..9}; do
                     for (const [i, nvme] of data.entries()) {
                         if (i > 0) output += '<br><br>';
 
-                        if (nvme.Models.length > 0) {
-                            output += colorizeSsdModel(nvme.Models[0], 100 - Number(nvme.Useds[0]));
+                        const health = getSsdHealth(nvme);
 
-                            if (nvme.Integrity_Errors.length > 0) {
-                                for (const nvmeIntegrity_Error of nvme.Integrity_Errors) {
-                                    if (nvmeIntegrity_Error != 0) {
-                                        output += ' (';
-                                        output += \`0E: \${nvmeIntegrity_Error}-故障！\`;
-                                        if (nvme.Available_Spares.length > 0) {
-                                            output += ', ';
-                                            for (const Available_Spare of nvme.Available_Spares) {
-                                                output += \`备用空间: \${Available_Spare}\`;
-                                            }
-                                        }
-                                        output += ')';
-                                    }
-                                }
-                            }
+                        if (nvme.Models.length > 0) {
+                            output += colorizeSsdModel(nvme.Models[0], health.state);
                         }
 
                         if (nvme.Capacitys.length > 0) {
@@ -970,11 +1118,14 @@ for x in {0..9}; do
                         if (linkInfo.length > 0) {
                             output += \`<br>\${linkInfo.join(' | ')}\`;
                         }
+
+                        output += '<br>' + renderSsdHealth(health);
                     }
-                    return output;
+                    return output || renderSsdHealth(getSsdHealth({}));
 
                 } else {
-                    return '提示: 未安装 NVMe硬盘 或已直通 NVMe 控制器!';
+                    return '提示: 未安装 NVMe硬盘 或已直通 NVMe 控制器!<br>' +
+                        renderSsdHealth(getSsdHealth({}));
                 }
             },
         },
@@ -1226,6 +1377,7 @@ cat >> "$pvemanagerlib" << 'EOF'
             --pve-manager-status-low: #008000;
             --pve-manager-status-medium: #ffa500;
             --pve-manager-status-high: #ff0000;
+            --pve-manager-status-unknown: #888888;
         }
     `;
     // Proxmox Dark
@@ -1236,6 +1388,7 @@ cat >> "$pvemanagerlib" << 'EOF'
                 --pve-manager-status-low: #3A7D6A;
                 --pve-manager-status-medium: #C28B2C;
                 --pve-manager-status-high: #C45B5B;
+                --pve-manager-status-unknown: #999999;
             }
         `;
         style.textContent += darkTheme.media
@@ -1472,10 +1625,10 @@ calculate_height_increase() {
         total_lines=$((total_lines + core_freq_lines))
     fi
 
-    # itemId:nvme-status(NVMe硬盘): 固定6行每个
+    # itemId:nvme-status(NVMe硬盘): 固定7行每个
     local nvme_count=$(lsblk -d -o NAME | grep -c 'nvme[0-9]')
     if [ "$nvme_count" -gt 0 ]; then
-        local nvme_lines=$((nvme_count * 6))
+        local nvme_lines=$((nvme_count * 7))
         total_lines=$((total_lines + nvme_lines))
         module_count=$((module_count + nvme_count))
     fi
