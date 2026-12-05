@@ -298,13 +298,56 @@ EOF
 # 将當前已安装版本写入节点状态 API
 printf "        \$res->{pve_manager_status_version} = '%s';\n" "$SCRIPT_VERSION" >> "$tmpf1"
 
+cat >> "$tmpf1" << 'EOF'
+
+        my %pms_io_samples;
+        my $pms_read_line = sub {
+            my ($path) = @_;
+            open my $fh, '<', $path or return undef;
+            my $line = <$fh>;
+            close $fh;
+            return undef unless defined $line;
+            chomp $line;
+            return $line;
+        };
+
+        my $pms_boot = $pms_read_line->('/proc/sys/kernel/random/boot_id');
+        my %pms_diskseq;
+
+        for my $path (glob('/sys/block/nvme*n1')) {
+            my ($name) = $path =~ m{/((?:nvme)[0-9]+n1)$};
+            next unless defined $name;
+            my $seq = $pms_read_line->("$path/diskseq");
+            $pms_diskseq{$name} = $seq if defined($seq) && $seq =~ /^[0-9]+$/;
+        }
+
+        my $pms_time = eval {
+            require Time::HiRes;
+            sprintf('%.0f', Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) * 1000000);
+        };
+
+        if (defined($pms_boot) && $pms_boot =~ /^[0-9a-f-]{36}$/ && defined($pms_time) && open(my $stats, '<', '/proc/diskstats')) {
+            while (my $line = <$stats>) {
+                my (undef, undef, $name, @fields) = split ' ', $line;
+                next unless defined($name) && exists $pms_diskseq{$name};
+                next unless @fields >= 11 && !grep { $_ !~ /^[0-9]+$/ } @fields;
+
+                my $seq = $pms_read_line->("/sys/block/$name/diskseq");
+                next unless defined($seq) && $seq eq $pms_diskseq{$name};
+
+                $pms_io_samples{$name} = join(' ', 'NVMe IO:', $pms_boot, $seq, $name, $pms_time, @fields) . "\n";
+            }
+            close $stats;
+        }
+EOF
+
 for x in {0..9}; do
     for dev in "/dev/nvme${x}" "/dev/nvme${x}n1"; do
         if [ -b "$dev" ]; then
             cat >> "$tmpf1" << EOF
 
         my \$nvme${x}_info = \`sudo smartctl -a $dev | grep -E "Model Number|Serial Number|Firmware Version|NVMe Version|(Total|Namespace)[^:]+Capacity|Temperature:|Available Spare:|Available Spare Threshold:|Percentage|Data Unit|Power Cycles|Power On Hours|Unsafe Shutdowns|Integrity Errors|Critical Warning:|Error Information Log Entries:"\`;
-        my \$nvme${x}_io = \`sudo iostat -d -x -k 1 1 | grep -E "^${dev##*/}"\`;
+        my \$nvme${x}_io = \$pms_io_samples{'nvme${x}n1'} // '';
         my \$nvme${x}_pcie = '';
         if (open my \$speed_fh, '<', '/sys/class/nvme/nvme${x}/device/current_link_speed') {
             my \$speed = <\$speed_fh>;
@@ -843,12 +886,59 @@ for x in {0..9}; do
                     if (latencyNum < 1) return \`<span style="color:var(--pve-manager-status-low); font-weight:bold;">\${latency}ms</span>\`;
                     return \`<span style="color:var(--pve-manager-status-medium); font-weight:bold;">\${latency}ms</span>\`;
                 }
+                function getNvmeIo(value, field) {
+                    const empty = state => ({state, readSpeed: '0.00', writeSpeed: '0.00', readLatency: '0.00', writeLatency: '0.00', load: '0.00'});
+                    const sample = typeof value === 'string' && value.match(/^NVMe IO: ([0-9a-f-]{36}) ([0-9]+) (nvme${x}n1) ([0-9]+) ([0-9]+(?: [0-9]+){10,})$/m);
+                    if (!sample) {
+                        delete field.pmsNvmeIo;
+                        return empty('unknown');
+                    }
+
+                    const identity = sample.slice(1, 4).join(':');
+                    const time = BigInt(sample[4]);
+                    const fields = sample[5].split(' ');
+                    const counters = [0, 2, 3, 4, 6, 7, 9].map(i => BigInt(fields[i]));
+                    const previous = field.pmsNvmeIo;
+                    const current = {identity, time, counters, result: empty('pending')};
+
+                    if (previous && previous.identity === identity) {
+                        if (time <= previous.time) return previous.result;
+                        const elapsed = Number(time - previous.time) / 1000000;
+                        if (elapsed <= 10 && counters.every((n, i) => n >= previous.counters[i])) {
+                            const [reads, readSectors, readMs, writes, writeSectors, writeMs, busyMs] =
+                                counters.map((n, i) => Number(n - previous.counters[i]));
+                            current.result = {
+                                state: 'ready',
+                                readSpeed: (readSectors / 2048 / elapsed).toFixed(2),
+                                writeSpeed: (writeSectors / 2048 / elapsed).toFixed(2),
+                                readLatency: (reads ? readMs / reads : 0).toFixed(2),
+                                writeLatency: (writes ? writeMs / writes : 0).toFixed(2),
+                                load: Math.min(100, busyMs / (elapsed * 10)).toFixed(2)
+                            };
+                        }
+                    }
+
+                    field.pmsNvmeIo = current;
+                    return current.result;
+                }
+
+                const io = getNvmeIo(value, this);
+
+                function formatIo(metric, unit, renderer) {
+                    if (io.state === 'ready') {
+                        return renderer(metric);
+                    }
+                    return colorizeSsdHealth(
+                        (io.state === 'pending' ? '0.00' : '--') + unit,
+                        'unknown'
+                    );
+                }
                 if (typeof value === 'string' && value.length > 0) {
                     value = value.replace(/Â/g, '');
                     let data = [];
                     let nvmeNumber = -1;
 
-                    let nvmes = value.matchAll(/(^(?:Model|Serial Number:|Firmware Version:|NVMe Version:|PCIe Link:|Total|Namespace|Temperature:|Available Spare:|Available Spare Threshold:|Percentage|Data|Power|Unsafe|Critical Warning:|Media and Data Integrity Errors:|Error Information Log Entries:|nvme)[\s\S]*)+/gm);
+                    let nvmes = value.matchAll(/(^(?:Model|Serial Number:|Firmware Version:|NVMe Version:|PCIe Link:|Total|Namespace|Temperature:|Available Spare:|Available Spare Threshold:|Percentage|Data|Power|Unsafe|Critical Warning:|Media and Data Integrity Errors:|Error Information Log Entries:|NVMe IO:)[\s\S]*)+/gm);
 
                     for (const nvme of nvmes) {
                         if (nvmeNumber === -1 || /Model Number:/.test(nvme[1])) {
@@ -871,13 +961,7 @@ for x in {0..9}; do
                                 Writtens: [],
                                 Cycles: [],
                                 Hours: [],
-                                Shutdowns: [],
-                                States: [],
-                                r_kBs: [],
-                                r_awaits: [],
-                                w_kBs: [],
-                                w_awaits: [],
-                                utils: []
+                                Shutdowns: []
                             };
                         }
 
@@ -971,19 +1055,6 @@ for x in {0..9}; do
                         for (const Shutdown of Shutdowns) {
                             data[nvmeNumber]['Shutdowns'].push(Shutdown[1]);
                         }
-
-                        let States = nvme[1].matchAll(/^nvme\S+(( *\d+\.\d{2}){22})/gm);
-                        for (const State of States) {
-                            data[nvmeNumber]['States'].push(State[1]);
-                            const IO_array = [...State[1].matchAll(/\d+\.\d{2}/g)];
-                            if (IO_array.length > 0) {
-                                data[nvmeNumber]['r_kBs'].push(IO_array[1]);
-                                data[nvmeNumber]['r_awaits'].push(IO_array[4]);
-                                data[nvmeNumber]['w_kBs'].push(IO_array[7]);
-                                data[nvmeNumber]['w_awaits'].push(IO_array[10]);
-                                data[nvmeNumber]['utils'].push(IO_array[21]);
-                            }
-                        }
                     }
 
                     let output = '';
@@ -1033,56 +1104,16 @@ for x in {0..9}; do
                             }
                         }
 
-                        if (nvme.utils.length > 0) {
-                            output += ' | ';
-                            for (const nvme_util of nvme.utils) {
-                                output += \`负载: \${colorizeSsdLoad(nvme_util)}\`;
-                            }
-                        }
+                        output += ' | 负载: ' + formatIo(io.load, '%', colorizeSsdLoad);
                         output += '<br>';
 
-                        if (nvme.States.length > 0) {
-                            output += 'I/O: ';
-                            if (nvme.r_kBs.length > 0 || nvme.r_awaits.length > 0) {
-                                output += '读-';
-                                if (nvme.r_kBs.length > 0) {
-                                    for (const nvme_r_kB of nvme.r_kBs) {
-                                        var nvme_r_mB = \`\${nvme_r_kB}\` / 1024;
-                                        nvme_r_mB = nvme_r_mB.toFixed(2);
-                                        output += \`速度 \${colorizeIoSpeed(nvme_r_mB)}\`;
-                                    }
-                                }
-                                if (nvme.r_awaits.length > 0) {
-                                    output += ', ';
-                                    for (const nvme_r_await of nvme.r_awaits) {
-                                        output += \`延迟 \${colorizeIoLatency(nvme_r_await)}\`;
-                                    }
-                                }
-                            }
-
-                            if (nvme.w_kBs.length > 0 || nvme.w_awaits.length > 0) {
-                                if (nvme.r_kBs.length > 0 || nvme.r_awaits.length > 0) {
-                                    output += ' / ';
-                                }
-                                output += '写-';
-                                if (nvme.w_kBs.length > 0) {
-                                    for (const nvme_w_kB of nvme.w_kBs) {
-                                        var nvme_w_mB = \`\${nvme_w_kB}\` / 1024;
-                                        nvme_w_mB = nvme_w_mB.toFixed(2);
-                                        output += \`速度 \${colorizeIoSpeed(nvme_w_mB)}\`;
-                                    }
-                                }
-                                if (nvme.w_awaits.length > 0) {
-                                    output += ', ';
-                                    for (const nvme_w_await of nvme.w_awaits) {
-                                        output += \`延迟 \${colorizeIoLatency(nvme_w_await)}\`;
-                                    }
-                                }
-                            }
-                        }
+                        output += 'I/O: 读-速度 ' + formatIo(io.readSpeed, 'MB/s', colorizeIoSpeed) +
+                            ', 延迟 ' + formatIo(io.readLatency, 'ms', colorizeIoLatency) +
+                            ' / 写-速度 ' + formatIo(io.writeSpeed, 'MB/s', colorizeIoSpeed) +
+                            ', 延迟 ' + formatIo(io.writeLatency, 'ms', colorizeIoLatency);
 
                         const identityInfo = [];
-                        if (nvme.Serials.length > 0) {
+                        if (nvme.Serials.length > 0) {  
                             identityInfo.push(\`序列号: \${nvme.Serials[0]}\`);
                         }
                         if (nvme.Firmwares.length > 0) {
