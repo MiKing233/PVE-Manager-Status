@@ -35,6 +35,8 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/MiKing233/PVE-Manager-St
 
 若要安装特定版本, 请在项目 Releases 页面选择安装. 
 
+<br>
+
 > [!WARNING]
 > dev 分支包含尚未正式发布的最新功能及各项改进, 我们欢迎大家参与开发预览版本的测试与体验, 并通过 GitHub Issues 反馈发现的问题.
 >
@@ -43,6 +45,8 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/MiKing233/PVE-Manager-St
 ```
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/MiKing233/PVE-Manager-Status/dev/pve-manager-status.sh)"
 ```
+
+<br>
 
 > [!IMPORTANT]
 > 若此时可以看到 PVE-Manager-Status 带来的扩展硬件监控信息, 但无法看到风扇转速信息, 这代表 sensors 命令输出中不包含风扇转速信息, 你可能需要安装额外的传感器驱动包. 不同厂商不同设备间使用的接口都可能有所不同, 在此无法一概而论.
@@ -54,6 +58,8 @@ wget -O /root/it87-dkms_1.0.63-1_all.deb https://raw.githubusercontent.com/MiKin
 ```
 
 安装完成后, 重启系统并再次检查风扇转速信息.
+
+<br>
 
 ## 已知问题
 
