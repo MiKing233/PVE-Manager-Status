@@ -142,7 +142,7 @@ echo && sleep 0.5
 
 # 软件包依赖
 echo -e "🗃️ 正在检查依赖软件包:"
-dep_packages=(sudo sysstat lm-sensors smartmontools linux-cpupower)
+dep_packages=(sudo lm-sensors smartmontools linux-cpupower)
 dep_missing=()
 
 # 检查依赖状态
@@ -228,7 +228,6 @@ done
 SENSORS_PATH=$(command -v sensors)
 TURBOSTAT_PATH=$(command -v turbostat)
 SMARTCTL_PATH=$(command -v smartctl)
-IOSTAT_PATH=$(command -v iostat)
 
 # 配置 sudoers 规则内容
 echo -e "正在配置 sudoers 规则内容并进行语法检查..."
@@ -236,14 +235,13 @@ read -r -d '' SUDOERS_CONTENT << EOM
 # Allow www-data user (PVE Web GUI) to run specific hardware monitoring commands
 # This file is managed by pve-manager-status.sh (https://github.com/MiKing233/PVE-Manager-Status)
 
-Cmnd_Alias PVE_MANAGER_STATUS = ${SENSORS_PATH}, ${TURBOSTAT_PATH}, ${SMARTCTL_PATH}, ${IOSTAT_PATH}
+Cmnd_Alias PVE_MANAGER_STATUS = ${SENSORS_PATH}, ${TURBOSTAT_PATH}, ${SMARTCTL_PATH}
 Defaults!PVE_MANAGER_STATUS !log_allowed
 Defaults!PVE_MANAGER_STATUS !pam_session
 
 www-data ALL=(root) NOPASSWD: ${SENSORS_PATH}
 www-data ALL=(root) NOPASSWD: ${TURBOSTAT_PATH} -S -q -s PkgWatt -i 0.1 -n 1 -c package
 www-data ALL=(root) NOPASSWD: ${SMARTCTL_PATH} -a /dev/*
-www-data ALL=(root) NOPASSWD: ${IOSTAT_PATH} -d -x -k 1 1
 
 EOM
 
