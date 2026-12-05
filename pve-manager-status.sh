@@ -874,9 +874,9 @@ for x in {0..9}; do
                 }
                 function colorizeIoSpeed(speed) {
                     const speedNum = parseFloat(speed);
-                    if (speedNum > 1000) return \`<span style="color:var(--pve-manager-status-high); font-weight:bold;">\${speed}MB/s</span>\`;
-                    if (speedNum < 100) return \`<span style="color:var(--pve-manager-status-low); font-weight:bold;">\${speed}MB/s</span>\`;
-                    return \`<span style="color:var(--pve-manager-status-medium); font-weight:bold;">\${speed}MB/s</span>\`;
+                    if (speedNum > 1000) return \`<span style="color:var(--pve-manager-status-high); font-weight:bold;">\${speed}MiB/s</span>\`;
+                    if (speedNum < 100) return \`<span style="color:var(--pve-manager-status-low); font-weight:bold;">\${speed}MiB/s</span>\`;
+                    return \`<span style="color:var(--pve-manager-status-medium); font-weight:bold;">\${speed}MiB/s</span>\`;
                 }
                 function colorizeIoLatency(latency) {
                     const latencyNum = parseFloat(latency);
@@ -885,34 +885,68 @@ for x in {0..9}; do
                     return \`<span style="color:var(--pve-manager-status-medium); font-weight:bold;">\${latency}ms</span>\`;
                 }
                 function getNvmeIo(value, field) {
-                    const empty = state => ({state, readSpeed: '0.00', writeSpeed: '0.00', readLatency: '0.00', writeLatency: '0.00', load: '0.00'});
-                    const sample = typeof value === 'string' && value.match(/^NVMe IO: ([0-9a-f-]{36}) ([0-9]+) (nvme${x}n1) ([0-9]+) ([0-9]+(?: [0-9]+){10,})$/m);
+                    const sample = typeof value === 'string' && value.match(/^NVMe IO: ([0-9a-f-]{36}) ([0-9]+) (nvme${x}n1) ([0-9]+) ([0-9]+(?: [0-9]+){10}(?: [^ \r\n]+)*)$/m);
                     if (!sample) {
                         delete field.pmsNvmeIo;
-                        return empty('unknown');
+                        return {state: 'unknown'};
                     }
 
                     const identity = sample.slice(1, 4).join(':');
                     const time = BigInt(sample[4]);
-                    const fields = sample[5].split(' ');
-                    const counters = [0, 2, 3, 4, 6, 7, 9].map(i => BigInt(fields[i]));
+                    const counters = sample[5].split(' ').slice(0, 17).map(n => /^[0-9]+$/.test(n) ? BigInt(n) : null);
                     const previous = field.pmsNvmeIo;
-                    const current = {identity, time, counters, result: empty('pending')};
+                    const current = {identity, time, counters, result: {state: 'pending', inFlight: Number(counters[8])}};
 
                     if (previous && previous.identity === identity) {
                         if (time <= previous.time) return previous.result;
                         const elapsed = Number(time - previous.time) / 1000000;
-                        if (elapsed <= 10 && counters.every((n, i) => n >= previous.counters[i])) {
-                            const [reads, readSectors, readMs, writes, writeSectors, writeMs, busyMs] =
-                                counters.map((n, i) => Number(n - previous.counters[i]));
+                        const delta = i => typeof counters[i] === 'bigint' && typeof previous.counters[i] === 'bigint' && counters[i] >= previous.counters[i]
+                            ? Number(counters[i] - previous.counters[i]) : null;
+                        const core = [0, 2, 3, 4, 6, 7, 9].map(delta);
+
+                        if (elapsed <= 10 && core.every(n => n !== null)) {
+                            const [reads, readSectors, readMs, writes, writeSectors, writeMs, busyMs] = core;
+                            const average = (total, count) => count ? total / count : 0;
+                            const rate = count => count === null ? null : count / elapsed;
+                            const mergedRatio = (merged, count) => merged === null ? null : average(merged * 100, merged + count);
+                            const readMerged = delta(1);
+                            const writeMerged = delta(5);
+                            const weightedMs = delta(10);
+                            const discard = [11, 12, 13, 14].map(delta);
+                            const flush = [15, 16].map(delta);
+
                             current.result = {
                                 state: 'ready',
-                                readSpeed: (readSectors / 2048 / elapsed).toFixed(2),
-                                writeSpeed: (writeSectors / 2048 / elapsed).toFixed(2),
-                                readLatency: (reads ? readMs / reads : 0).toFixed(2),
-                                writeLatency: (writes ? writeMs / writes : 0).toFixed(2),
-                                load: Math.min(100, busyMs / (elapsed * 10)).toFixed(2)
+                                elapsed,
+                                inFlight: current.result.inFlight,
+                                readSpeed: readSectors / 2048 / elapsed,
+                                writeSpeed: writeSectors / 2048 / elapsed,
+                                readLatency: average(readMs, reads),
+                                writeLatency: average(writeMs, writes),
+                                load: Math.min(100, busyMs / (elapsed * 10)),
+                                readIops: rate(reads),
+                                writeIops: rate(writes),
+                                totalIops: rate(reads + writes),
+                                readSize: average(readSectors / 2, reads),
+                                writeSize: average(writeSectors / 2, writes),
+                                readMergeRate: rate(readMerged),
+                                writeMergeRate: rate(writeMerged),
+                                readMergeRatio: mergedRatio(readMerged, reads),
+                                writeMergeRatio: mergedRatio(writeMerged, writes),
+                                queue: weightedMs === null ? null : weightedMs / (elapsed * 1000)
                             };
+
+                            if (discard.every(n => n !== null)) {
+                                const [count, merged, sectors, ms] = discard;
+                                current.result.discard = {
+                                    iops: rate(count), latency: average(ms, count), speed: rate(sectors / 2048),
+                                    size: average(sectors / 2, count), mergeRate: rate(merged), mergeRatio: mergedRatio(merged, count)
+                                };
+                            }
+                            if (flush.every(n => n !== null)) {
+                                const [count, ms] = flush;
+                                current.result.flush = {iops: rate(count), latency: average(ms, count)};
+                            }
                         }
                     }
 
@@ -922,14 +956,76 @@ for x in {0..9}; do
 
                 const io = getNvmeIo(value, this);
 
-                function formatIo(metric, unit, renderer) {
-                    if (io.state === 'ready') {
-                        return renderer(metric);
+                function formatIo(metric, unit, renderer, detail = false) {
+                    if (io.state === 'ready' && Number.isFinite(metric)) {
+                        return renderer(metric.toFixed(2));
                     }
                     return colorizeSsdHealth(
-                        (io.state === 'pending' ? '0.00' : '--') + unit,
+                        detail ? '--' : (io.state === 'pending' ? '0.00' : '--') + unit,
                         'unknown'
                     );
+                }
+
+                function formatIoDetail(metric, unit = '', digits = 2) {
+                    return Number.isFinite(metric) ? metric.toFixed(digits) + unit : colorizeSsdHealth('--', 'unknown');
+                }
+
+                function formatIoRate(metric, unit = '') {
+                    if (!Number.isFinite(metric)) return colorizeSsdHealth('--', 'unknown');
+                    const text = metric > 0 && metric < 1 ? '<1' : Math.round(metric).toLocaleString('en-US');
+                    return Ext.String.htmlEncode(text + unit);
+                }
+
+                function renderNvmeIo() {
+                    const readSpeed = formatIo(io.readSpeed, 'MiB/s', colorizeIoSpeed, true);
+                    const writeSpeed = formatIo(io.writeSpeed, 'MiB/s', colorizeIoSpeed, true);
+                    const readLatency = formatIo(io.readLatency, 'ms', colorizeIoLatency, true);
+                    const writeLatency = formatIo(io.writeLatency, 'ms', colorizeIoLatency, true);
+                    const tip = ['<b>NVMe I/O 详情</b>'];
+
+                    if (io.state === 'pending') {
+                        tip.push(colorizeSsdHealth('等待采样，尚未获取有效数据', 'unknown'));
+                    } else if (io.state === 'unknown') {
+                        tip.push(colorizeSsdHealth('无法获取 I/O 数据', 'unknown'));
+                    }
+
+                    tip.push(
+                        '采样间隔: ' + formatIoDetail(io.elapsed, 's', 3),
+                        'I/O 活跃时间占比: ' + formatIo(io.load, '%', colorizeSsdLoad, true),
+                        '读写总 IOPS: ' + formatIoRate(io.totalIops),
+                        '平均队列长度: ' + formatIoDetail(io.queue),
+                        '当前未完成 I/O: ' + formatIoDetail(io.inFlight, '', 0)
+                    );
+
+                    const rows = [
+                        ['速度', readSpeed, writeSpeed],
+                        ['平均延迟', readLatency, writeLatency],
+                        ['IOPS', formatIoRate(io.readIops), formatIoRate(io.writeIops)],
+                        ['平均请求大小', formatIoDetail(io.readSize, 'KiB'), formatIoDetail(io.writeSize, 'KiB')],
+                        ['合并请求速率', formatIoRate(io.readMergeRate, '次/s'), formatIoRate(io.writeMergeRate, '次/s')],
+                        ['合并请求比例', formatIoDetail(io.readMergeRatio, '%'), formatIoDetail(io.writeMergeRatio, '%')]
+                    ];
+                    const cellStyle = ' style="text-align:right; white-space:nowrap; padding-left:12px;"';
+                    const table = '<table style="width:100%; border-collapse:collapse; font:inherit;"><tbody>' +
+                        '<tr><td><b>读写统计</b></td><td' + cellStyle + '><b>读取</b></td><td' + cellStyle + '><b>写入</b></td></tr>' +
+                        rows.map(row => '<tr><td style="white-space:nowrap;">' + row[0] + '</td><td' + cellStyle + '>' + row[1] +
+                            '</td><td' + cellStyle + '>' + row[2] + '</td></tr>').join('') + '</tbody></table>';
+                    const divider = '<div style="border-top:1px solid currentColor; opacity:0.25; margin:5px 0;"></div>';
+                    const discard = io.discard || {};
+                    const flush = io.flush || {};
+                    const mergeRatio = formatIoDetail(discard.mergeRatio, '%');
+                    const details = tip.join('<br>') + divider + table + divider +
+                        '<b>数据块释放 (Discard)</b><br>' +
+                        'IOPS: ' + formatIoRate(discard.iops) + ' | 平均延迟: ' + formatIoDetail(discard.latency, 'ms') + '<br>' +
+                        '处理速率: ' + formatIoDetail(discard.speed, 'MiB/s') + ' | 平均请求大小: ' + formatIoDetail(discard.size, 'KiB') + '<br>' +
+                        '合并请求: ' + formatIoRate(discard.mergeRate, '次/s') + ' (' + mergeRatio + ')' + divider +
+                        '<b>写入缓存刷写 (Flush)</b><br>' +
+                        'IOPS: ' + formatIoRate(flush.iops) + ' | 平均延迟: ' + formatIoDetail(flush.latency, 'ms');
+
+                    return 'I/O: <span style="cursor:help; white-space:nowrap;" data-qtip="' + Ext.String.htmlEncode(details) + '">' +
+                        '读取 ' + formatIo(io.readSpeed, 'MiB/s', colorizeIoSpeed) + ' (' + formatIo(io.readLatency, 'ms', colorizeIoLatency) + ')' +
+                        ' | 写入 ' + formatIo(io.writeSpeed, 'MiB/s', colorizeIoSpeed) + ' (' + formatIo(io.writeLatency, 'ms', colorizeIoLatency) + ')' +
+                        ' <i class="fa fa-info-circle info-blue"></i></span>';
                 }
                 if (typeof value === 'string' && value.length > 0) {
                     value = value.replace(/Â/g, '');
@@ -1105,10 +1201,7 @@ for x in {0..9}; do
                         output += ' | 负载: ' + formatIo(io.load, '%', colorizeSsdLoad);
                         output += '<br>';
 
-                        output += 'I/O: 读-速度 ' + formatIo(io.readSpeed, 'MB/s', colorizeIoSpeed) +
-                            ', 延迟 ' + formatIo(io.readLatency, 'ms', colorizeIoLatency) +
-                            ' / 写-速度 ' + formatIo(io.writeSpeed, 'MB/s', colorizeIoSpeed) +
-                            ', 延迟 ' + formatIo(io.writeLatency, 'ms', colorizeIoLatency);
+                        output += renderNvmeIo();
 
                         const identityInfo = [];
                         if (nvme.Serials.length > 0) {  
