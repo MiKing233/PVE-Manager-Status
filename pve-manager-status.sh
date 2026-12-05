@@ -820,7 +820,7 @@ for x in {0..9}; do
                     }
 
                     const tip = [
-                        '<b>NVMe 健康状态详情</b>',
+                        '<b>NVMe${x} 健康状态详情</b>',
                         '状态: ' + colorizeSsdHealth(status, health.state),
                         '健康警告: ' + colorizeSsdHealth(health.hex, health.warningState)
                     ];
@@ -981,7 +981,7 @@ for x in {0..9}; do
                     const writeSpeed = formatIo(io.writeSpeed, 'MiB/s', colorizeIoSpeed, true);
                     const readLatency = formatIo(io.readLatency, 'ms', colorizeIoLatency, true);
                     const writeLatency = formatIo(io.writeLatency, 'ms', colorizeIoLatency, true);
-                    const tip = ['<b>NVMe I/O 详情</b>'];
+                    const tip = ['<b>NVMe${x} I/O 详情</b>'];
 
                     if (io.state === 'pending') {
                         tip.push(colorizeSsdHealth('等待采样，尚未获取有效数据', 'unknown'));
