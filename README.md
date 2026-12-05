@@ -15,22 +15,36 @@ PVE-Manager-Status 是一款强大的开源脚本工具, 通过实时基于动�
 
 - 为ProxmoxVE Web 管理界面的节点概要中添加各项硬件的实时监控信息.
 - 根据各项硬件的温度和负载, 使用红黄绿色从高到低来显示各项参数的数值.
-- 支持识别多块 NMVe 硬盘, 并根据寿命和压力负载显示动态色彩指标.
+- 支持识别多块 NVMe 硬盘, 并根据寿命和压力负载显示动态色彩指标.
 - 完善 zh-CN 本地化, 修复中文环境下缺失的部分翻译.
 
 ## 如何使用
 
-若要安装最新版本, 请通过 ssh 以 root 身份连接你的 Proxmox VE 节点, 并执行以下操作:
+> [!NOTE]
+> 以下命令将安装最新的正式版本, 推荐绝大多数用户使用.
+>
+> 请通过 ssh 以 root 身份连接你的 Proxmox VE 节点, 并执行以下操作:
 
 ```
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/MiKing233/PVE-Manager-Status/main/pve-manager-status.sh)"
 ```
 
-执行完毕后, 使用 Ctrl + F5 刷新浏览器 Proxmox VE Web 管理页面缓存.
+脚本执行完成后, 请使用 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>R</kbd> (Windows / Linux) 刷新浏览器 Proxmox VE Web 管理页面缓存.
+
+对于 macOS 请使用 <kbd>Command</kbd> + <kbd>Shift</kbd> + <kbd>R</kbd> (Chrome) 或 <kbd>Command</kbd> + <kbd>Option</kbd> + <kbd>R</kbd> (Safari) 刷新页面缓存.
 
 若要安装特定版本, 请在项目 Releases 页面选择安装. 
 
 > [!WARNING]
+> dev 分支包含尚未正式发布的最新功能及各项改进, 我们欢迎大家参与开发预览版本的测试与体验, 并通过 GitHub Issues 反馈发现的问题.
+>
+> 请注意, dev 分支中的功能及改进可能尚未经过完整的测试与验证, **请勿在任何正式或关键的生产环境中安装 dev 分支的版本!**
+
+```
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/MiKing233/PVE-Manager-Status/dev/pve-manager-status.sh)"
+```
+
+> [!IMPORTANT]
 > 若此时可以看到 PVE-Manager-Status 带来的扩展硬件监控信息, 但无法看到风扇转速信息, 这代表 sensors 命令输出中不包含风扇转速信息, 你可能需要安装额外的传感器驱动包. 不同厂商不同设备间使用的接口都可能有所不同, 在此无法一概而论.
 
 对于使用 IT87 系列传感器的设备, 使用以下命令安装传感器驱动包 it87-dkms_1.0.63-1_all.deb
@@ -44,11 +58,10 @@ wget -O /root/it87-dkms_1.0.63-1_all.deb https://raw.githubusercontent.com/MiKin
 ## 已知问题
 
 - SATA 硬盘监控的代码实现部分, 未经过任何形式的测试, 也许完全不起作用, 我目前没有能够使用 SATA 硬盘的 x86 设备无法对这部分进行测试.
-- nvme 硬盘监控部分对于 I/O 实时读写速度和延迟的实现代码使用目前常见的 iostat -d -x -k 1 1 但这将导致长时间运行后 iostat 进程休眠或被杀死, 你将会看到这部分监控参数"冻结", 在重启前将永远不再刷新, 目前尝试过使用其它方式实现这个功能避免冻结, 但都未能达到预期的效果, 有些实现方式复杂超出预期短期内无法解决, 另外一些能生效的方法则不够优雅, 会导致Web页面自动刷新间隔变得非常长.
 
 ## 未来计划
 
-- 修复长时间运行 nvme 硬盘监控部分 I/O读写延迟冻结的问题.
+- 暫無.
 
 ## 相容性
 
