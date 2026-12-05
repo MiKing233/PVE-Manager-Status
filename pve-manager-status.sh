@@ -880,7 +880,7 @@ for x in {0..9}; do
                 }
                 function colorizeIoLatency(latency) {
                     const latencyNum = parseFloat(latency);
-                    if (latencyNum > 10) return \`<span style="color:var(--pve-manager-status-high); font-weight:bold;">\${latency}ms</span>\`;
+                    if (latencyNum > 5) return \`<span style="color:var(--pve-manager-status-high); font-weight:bold;">\${latency}ms</span>\`;
                     if (latencyNum < 1) return \`<span style="color:var(--pve-manager-status-low); font-weight:bold;">\${latency}ms</span>\`;
                     return \`<span style="color:var(--pve-manager-status-medium); font-weight:bold;">\${latency}ms</span>\`;
                 }
