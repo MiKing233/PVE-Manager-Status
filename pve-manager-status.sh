@@ -764,6 +764,35 @@ for x in {0..9}; do
                     };
                 }
 
+                function getNvmeCapacity(value, info) {
+                    const match = value.match(/^Total NVM Capacity: *(.*)$/m);
+                    const total = match ? parseNvmeCapacity(match[1]) : null;
+                    if (total && total.bytes > 0n) return total.amount + total.unit;
+
+                    const namespaces = info.namespaces;
+                    // NN is an NSID upper bound; require complete coverage until namespace enumeration is available.
+                    if (!namespaces.length || info.count === null || Number(info.count) !== namespaces.length ||
+                        namespaces.some((ns, i) => ns.id !== i + 1 || !ns.capacity || ns.capacity.bytes <= 0n)) return '';
+                    if (namespaces.length === 1) {
+                        const cap = namespaces[0].capacity;
+                        return cap.amount + cap.unit;
+                    }
+
+                    const bytes = namespaces.reduce((sum, ns) => sum + ns.capacity.bytes, 0n);
+                    const units = ['B', 'kB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB'];
+                    let divisor = 1n;
+                    let index = 0;
+                    while (index < units.length - 1 && bytes >= divisor * 1000n) {
+                        divisor *= 1000n;
+                        index++;
+                    }
+                    if (index === 0) return bytes.toString() + units[index];
+                    const decimals = bytes < divisor * 10n ? 2 : bytes < divisor * 100n ? 1 : 0;
+                    const scale = 10n ** BigInt(decimals);
+                    const amount = (bytes * scale / divisor).toString().padStart(decimals + 1, '0');
+                    return (decimals ? amount.slice(0, -decimals) + '.' + amount.slice(-decimals) : amount) + units[index];
+                }
+
                 function formatNvmeLink(raw) {
                     const match = (raw || '').trim().match(/^([0-9]+(?:\.[0-9]+)?)\s+GT\/s(?:\s+PCIe)?\s+x([0-9]+)$/i);
                     if (!match || Number(match[1]) <= 0 || Number(match[2]) <= 0) return {text: raw || ''};
@@ -1206,10 +1235,9 @@ for x in {0..9}; do
                             data[nvmeNumber]['Error_Log_Entries'].push(Error_Log_Entry[1].trim());
                         }
 
-                        const Capacity = nvme[1].match(/^Total[^:]+Capacity:[^\[]*\[([ \S]*)\]$/m)
-                            || nvme[1].match(/^Namespace[^:]+Capacity:[^\[]*\[([ \S]*)\]$/m);
+                        const Capacity = getNvmeCapacity(nvme[1], data[nvmeNumber].Device_Info);
                         if (Capacity) {
-                            data[nvmeNumber]['Capacitys'].push(Capacity[1]);
+                            data[nvmeNumber]['Capacitys'].push(Capacity);
                         }
 
                         let Temperatures = nvme[1].matchAll(/^Temperature: *([\d]*)[ \S]*$/gm);
