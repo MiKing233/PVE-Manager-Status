@@ -242,6 +242,7 @@ Defaults!PVE_MANAGER_STATUS !pam_session
 www-data ALL=(root) NOPASSWD: ${SENSORS_PATH}
 www-data ALL=(root) NOPASSWD: ${TURBOSTAT_PATH} -S -q -s PkgWatt -i 0.1 -n 1 -c package
 www-data ALL=(root) NOPASSWD: ${SMARTCTL_PATH} -a /dev/*
+www-data ALL=(root) NOPASSWD: ${SMARTCTL_PATH} ^-i /dev/nvme[0-9]+n[0-9]+$
 
 EOM
 
@@ -337,14 +338,85 @@ cat >> "$tmpf1" << 'EOF'
             }
             close $stats;
         }
+
+        my $pms_nvme_info = sub {
+            my ($controller) = @_;
+            return '' unless $controller =~ /^nvme[0-9]+$/ && -c "/dev/$controller";
+
+            my @info;
+            my %ns_lines;
+            my $ns_pattern = qr/^Namespace ([0-9]+) (?:Size\/Capacity|Size|Capacity|Utilization|Formatted LBA Size|IEEE EUI-64):/;
+            if (open my $fh, '-|', 'sudo', '-n', 'smartctl', '-a', "/dev/$controller") {
+                while (my $line = <$fh>) {
+                    if ($line =~ $ns_pattern) {
+                        push @{$ns_lines{$1}}, $line;
+                    } elsif ($line =~ /Model Number|Serial Number|Firmware Version|NVMe Version|^Total NVM Capacity:|^Number of Namespaces:|Temperature:|Available Spare:|Available Spare Threshold:|Percentage|Data Unit|Power Cycles|Power On Hours|Unsafe Shutdowns|Integrity Errors|Critical Warning:|Error Information Log Entries:/) {
+                        push @info, $line;
+                    }
+                }
+                close $fh; # smartctl -a may return nonzero for valid SMART warnings.
+            }
+
+            # Enumerate Linux-visible namespaces through the controller's own sysfs directory.
+            my %devices;
+            my $complete = 1;
+            my $dir = "/sys/class/nvme/$controller";
+            if (opendir my $dh, $dir) {
+                for my $name (sort readdir $dh) {
+                    if ($name =~ /^nvme[0-9]+c[0-9]+n[0-9]+$/) {
+                        $complete = 0; # Native multipath needs separate handling.
+                        next;
+                    }
+                    next unless $name =~ /^nvme[0-9]+n[0-9]+$/;
+                    my $id = $pms_read_line->("$dir/$name/nsid");
+                    if (!defined($id) || $id !~ /^[1-9][0-9]*$/ || $id > 4294967294 || exists $devices{$id}) {
+                        $complete = 0;
+                        next;
+                    }
+                    $devices{$id} = $name;
+                }
+                closedir $dh;
+            } else {
+                $complete = 0;
+            }
+
+            my @ids = sort { $a <=> $b } keys %devices;
+            # Without a confirmed list, keep existing details but do not infer total capacity.
+            $complete = 0 unless @ids;
+            my $has_capacity = sub {
+                my ($lines) = @_;
+                return scalar grep { /^Namespace [0-9]+ (?:Size\/Capacity|Capacity):\s+([0-9][0-9, ]*)(?:\s+\[.*\])?\s*$/ && $1 =~ /[1-9]/ } @$lines;
+            };
+            for my $id (@ids) {
+                my $lines = $ns_lines{$id} // [];
+                # Utilization and EUI-64 are optional; their absence is not a reason to query again.
+                next if $has_capacity->($lines) && grep { /^Namespace [0-9]+ Formatted LBA Size:\s+[1-9][0-9]*\s*$/ } @$lines;
+                my $device = "/dev/$devices{$id}";
+                next unless -b $device;
+                my @extra;
+                if (open my $fh, '-|', 'sudo', '-n', 'smartctl', '-i', $device) {
+                    while (my $line = <$fh>) {
+                        push @extra, $line if $line =~ $ns_pattern && $1 eq $id;
+                    }
+                    if (close($fh) && @extra && ($has_capacity->(\@extra) || !@$lines)) {
+                        $ns_lines{$id} = \@extra;
+                    }
+                }
+            }
+
+            # Exclude stale or unrelated Namespace data when enumeration succeeded.
+            my @visible = $complete ? @ids : sort { $a <=> $b } keys %ns_lines;
+            push @info, 'Namespace IDs: ' . ($complete ? join(' ', @ids) : 'unknown') . "\n";
+            push @info, map { @{$ns_lines{$_} // []} } @visible;
+            return join('', @info);
+        };
 EOF
 
 for x in {0..9}; do
-    for dev in "/dev/nvme${x}" "/dev/nvme${x}n1"; do
-        if [ -b "$dev" ]; then
-            cat >> "$tmpf1" << EOF
+    if [ -c "/dev/nvme${x}" ]; then
+        cat >> "$tmpf1" << EOF
 
-        my \$nvme${x}_info = \`sudo smartctl -a $dev | grep -E "Model Number|Serial Number|Firmware Version|NVMe Version|(Total|Namespace)[^:]+Capacity|^Number of Namespaces:|^Namespace [0-9]+ (Size|Utilization|Formatted LBA Size|IEEE EUI-64):|Temperature:|Available Spare:|Available Spare Threshold:|Percentage|Data Unit|Power Cycles|Power On Hours|Unsafe Shutdowns|Integrity Errors|Critical Warning:|Error Information Log Entries:"\`;
+        my \$nvme${x}_info = \$pms_nvme_info->('nvme${x}');
         my \$nvme${x}_io = \$pms_io_samples{'nvme${x}n1'} // '';
         my \$nvme${x}_pcie = '';
         for my \$link (
@@ -366,9 +438,7 @@ for x in {0..9}; do
         }
         \$res->{nvme${x}_status} = \$nvme${x}_info . \$nvme${x}_pcie . \$nvme${x}_io;
 EOF
-            break
-        fi
-    done
+    fi
 done
 
 cat >> "$tmpf1" << 'EOF'
@@ -694,9 +764,8 @@ cat > "$tmpf2" << 'EOF'
 EOF
 
 for x in {0..9}; do
-    for dev in "/dev/nvme${x}" "/dev/nvme${x}n1"; do
-        if [ -b "$dev" ]; then
-            cat >> "$tmpf2" << EOF
+    if [ -c "/dev/nvme${x}" ]; then
+        cat >> "$tmpf2" << EOF
         {
             itemId: 'nvme${x}-status',
             colspan: 2,
@@ -733,9 +802,11 @@ for x in {0..9}; do
                 }
 
                 function parseNvmeDeviceInfo(value) {
-                    const count = value.match(/^Number of Namespaces: *([0-9]+) *$/m);
+                    const ids = value.match(/^Namespace IDs: *([0-9]+(?: [0-9]+)*) *$/m);
+                    const expected = ids ? ids[1].split(' ').map(Number) : null;
                     const maxLink = value.match(/^PCIe Max Link: *(.*)$/m);
                     const namespaces = new Map();
+                    for (const id of expected || []) namespaces.set(id, {id});
                     for (const match of value.matchAll(/^Namespace ([0-9]+) (Size\/Capacity|Size|Capacity|Utilization|Formatted LBA Size|IEEE EUI-64): *(.*)$/gm)) {
                         const id = Number(match[1]);
                         if (!Number.isSafeInteger(id) || id < 1 || id > 0xFFFFFFFE) continue;
@@ -758,7 +829,8 @@ for x in {0..9}; do
                         }
                     }
                     return {
-                        count: count ? count[1] : null,
+                        count: expected ? String(expected.length) : null,
+                        expected,
                         maxLink: maxLink ? maxLink[1].trim() : '',
                         namespaces: Array.from(namespaces.values()).sort((a, b) => a.id - b.id)
                     };
@@ -770,9 +842,11 @@ for x in {0..9}; do
                     if (total && total.bytes > 0n) return total.amount + total.unit;
 
                     const namespaces = info.namespaces;
-                    // NN is an NSID upper bound; require complete coverage until namespace enumeration is available.
-                    if (!namespaces.length || info.count === null || Number(info.count) !== namespaces.length ||
-                        namespaces.some((ns, i) => ns.id !== i + 1 || !ns.capacity || ns.capacity.bytes <= 0n)) return '';
+                    // Require valid capacity for every Linux-visible Namespace ID.
+                    const expected = info.expected;
+                    if (!expected || !expected.length || new Set(expected).size !== expected.length ||
+                        namespaces.length !== expected.length || namespaces.some(ns => !expected.includes(ns.id) ||
+                            !ns.capacity || ns.capacity.bytes <= 0n)) return '';
                     if (namespaces.length === 1) {
                         const cap = namespaces[0].capacity;
                         return cap.amount + cap.unit;
@@ -1354,9 +1428,7 @@ for x in {0..9}; do
             },
         },
 EOF
-            break
-        fi
-    done
+    fi
 done
 
 cat >> "$tmpf2" << 'EOF'
@@ -1850,7 +1922,13 @@ calculate_height_increase() {
     fi
 
     # itemId:nvme-status(NVMe硬盘): 固定5行每个
-    local nvme_count=$(lsblk -d -o NAME | grep -c 'nvme[0-9]')
+    local nvme_count=0
+    local x
+    for x in {0..9}; do
+        if [ -c "/dev/nvme${x}" ]; then
+            nvme_count=$((nvme_count + 1))
+        fi
+    done
     if [ "$nvme_count" -gt 0 ]; then
         local nvme_lines=$((nvme_count * 5))
         total_lines=$((total_lines + nvme_lines))
