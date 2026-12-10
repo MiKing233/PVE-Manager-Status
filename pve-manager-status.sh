@@ -521,24 +521,16 @@ cat > "$tmpf2" << 'EOF'
             title: gettext('传感器'),
             textField: 'sensors',
             renderer: function(value) {
-                function colorizeCpuTemp(temp) {
+                function colorizeTemp(temp, mediumThreshold, highThreshold) {
                     const tempNum = parseFloat(temp);
-                    if (tempNum < 60) return `<span style="color:var(--pve-manager-status-low); font-weight:bold;">${temp}°C</span>`;
-                    if (tempNum < 80) return `<span style="color:var(--pve-manager-status-medium); font-weight:bold;">${temp}°C</span>`;
+                    if (tempNum < mediumThreshold) return `<span style="color:var(--pve-manager-status-low); font-weight:bold;">${temp}°C</span>`;
+                    if (tempNum < highThreshold) return `<span style="color:var(--pve-manager-status-medium); font-weight:bold;">${temp}°C</span>`;
                     return `<span style="color:var(--pve-manager-status-high); font-weight:bold;">${temp}°C</span>`;
                 }
-                function colorizeGpuTemp(temp) {
-                    const tempNum = parseFloat(temp);
-                    if (tempNum < 60) return `<span style="color:var(--pve-manager-status-low); font-weight:bold;">${temp}°C</span>`;
-                    if (tempNum < 80) return `<span style="color:var(--pve-manager-status-medium); font-weight:bold;">${temp}°C</span>`;
-                    return `<span style="color:var(--pve-manager-status-high); font-weight:bold;">${temp}°C</span>`;
-                }
-                function colorizeAcpiTemp(temp) {
-                    const tempNum = parseFloat(temp);
-                    if (tempNum < 60) return `<span style="color:var(--pve-manager-status-low); font-weight:bold;">${temp}°C</span>`;
-                    if (tempNum < 80) return `<span style="color:var(--pve-manager-status-medium); font-weight:bold;">${temp}°C</span>`;
-                    return `<span style="color:var(--pve-manager-status-high); font-weight:bold;">${temp}°C</span>`;
-                }
+                const colorizeCpuTemp = temp => colorizeTemp(temp, 60, 80);
+                const colorizeGpuTemp = temp => colorizeTemp(temp, 60, 80);
+                const colorizeAcpiTemp = temp => colorizeTemp(temp, 60, 80);
+                const colorizePchTemp = temp => colorizeTemp(temp, 70, 85);
                 function colorizeFanRpm(rpm) {
                     const rpmNum = parseFloat(rpm);
                     if (rpmNum < 1500) return `<span style="color:var(--pve-manager-status-low); font-weight:bold;">${rpm}转/分钟</span>`;
@@ -565,6 +557,15 @@ cat > "$tmpf2" << 'EOF'
                         data[cpuNumber]['cores'].push(corecombi);
                     }
                 }
+
+                const pchTemps = [];
+                for (const block of value.split(/\r?\n[ \t]*\r?\n/)) {
+                    if (!/^pch_[a-z0-9_]+-virtual-\d+(?:\r?\n|$)/.test(block)) continue;
+                    for (const temp of block.matchAll(/^temp\d+:[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm)) {
+                        pchTemps.push(temp[1].replace(/^\+/, ''));
+                    }
+                }
+                let pchRendered = false;
 
                 let output = '';
                 for (const [i, cpu] of data.entries()) {
@@ -624,6 +625,11 @@ cat > "$tmpf2" << 'EOF'
                                 output = output.slice(0, -2);
                             }
                         }
+                    }
+
+                    if (!pchRendered && pchTemps.length > 0) {
+                        output += `PCH: ${pchTemps.map(colorizePchTemp).join(', ')} | `;
+                        pchRendered = true;
                     }
 
                     let FunStates = value.matchAll(/^(?:[a-zA-z]{2,3}\d{4}|dell_smm)-isa-(\w{4})$\n((?![ \S]+: *\d+ +RPM)[ \S]*?\n)*((?:[ \S]+: *\d+ RPM)[\s\S]*?^\n)+/gm);
