@@ -344,18 +344,23 @@ for x in {0..9}; do
         if [ -b "$dev" ]; then
             cat >> "$tmpf1" << EOF
 
-        my \$nvme${x}_info = \`sudo smartctl -a $dev | grep -E "Model Number|Serial Number|Firmware Version|NVMe Version|(Total|Namespace)[^:]+Capacity|Temperature:|Available Spare:|Available Spare Threshold:|Percentage|Data Unit|Power Cycles|Power On Hours|Unsafe Shutdowns|Integrity Errors|Critical Warning:|Error Information Log Entries:"\`;
+        my \$nvme${x}_info = \`sudo smartctl -a $dev | grep -E "Model Number|Serial Number|Firmware Version|NVMe Version|(Total|Namespace)[^:]+Capacity|^Number of Namespaces:|^Namespace [0-9]+ (Size|Utilization|Formatted LBA Size|IEEE EUI-64):|Temperature:|Available Spare:|Available Spare Threshold:|Percentage|Data Unit|Power Cycles|Power On Hours|Unsafe Shutdowns|Integrity Errors|Critical Warning:|Error Information Log Entries:"\`;
         my \$nvme${x}_io = \$pms_io_samples{'nvme${x}n1'} // '';
         my \$nvme${x}_pcie = '';
-        if (open my \$speed_fh, '<', '/sys/class/nvme/nvme${x}/device/current_link_speed') {
-            my \$speed = <\$speed_fh>;
-            close \$speed_fh;
-            if (open my \$width_fh, '<', '/sys/class/nvme/nvme${x}/device/current_link_width') {
-                my \$width = <\$width_fh>;
-                close \$width_fh;
-                if (defined \$speed && defined \$width) {
-                    chomp(\$speed, \$width);
-                    \$nvme${x}_pcie = "PCIe Link: \$speed x\$width\n";
+        for my \$link (
+            ['PCIe Link', 'current_link_speed', 'current_link_width'],
+            ['PCIe Max Link', 'max_link_speed', 'max_link_width']
+        ) {
+            if (open my \$speed_fh, '<', '/sys/class/nvme/nvme${x}/device/' . \$link->[1]) {
+                my \$speed = <\$speed_fh>;
+                close \$speed_fh;
+                if (open my \$width_fh, '<', '/sys/class/nvme/nvme${x}/device/' . \$link->[2]) {
+                    my \$width = <\$width_fh>;
+                    close \$width_fh;
+                    if (defined \$speed && defined \$width) {
+                        chomp(\$speed, \$width);
+                        \$nvme${x}_pcie .= "\$link->[0]: \$speed x\$width\n";
+                    }
                 }
             }
         }
@@ -720,8 +725,109 @@ for x in {0..9}; do
                         Ext.String.htmlEncode(String(text)) + '</span>';
                 }
 
-                function colorizeSsdModel(model, state) {
-                    return '型号: ' + colorizeSsdHealth(model, state);
+                function parseNvmeCapacity(value) {
+                    const match = value.trim().match(/^([0-9]+|[0-9]{1,3}(?:[ ,][0-9]{3})+)(?:\s+\[([0-9]+(?:\.[0-9]+)?)\s+([kMGTPEZY]?B)\])?$/i);
+                    if (!match) return null;
+                    const bytes = BigInt(match[1].replace(/[ ,]/g, ''));
+                    return {bytes, amount: match[2] || bytes.toString(), unit: match[3] || 'B'};
+                }
+
+                function parseNvmeDeviceInfo(value) {
+                    const count = value.match(/^Number of Namespaces: *([0-9]+) *$/m);
+                    const maxLink = value.match(/^PCIe Max Link: *(.*)$/m);
+                    const namespaces = new Map();
+                    for (const match of value.matchAll(/^Namespace ([0-9]+) (Size\/Capacity|Size|Capacity|Utilization|Formatted LBA Size|IEEE EUI-64): *(.*)$/gm)) {
+                        const id = Number(match[1]);
+                        if (!Number.isSafeInteger(id) || id < 1 || id > 0xFFFFFFFE) continue;
+                        if (!namespaces.has(id)) namespaces.set(id, {id});
+                        const ns = namespaces.get(id);
+                        const raw = match[3].trim();
+                        switch (match[2]) {
+                            case 'Size/Capacity': ns.size = ns.capacity = parseNvmeCapacity(raw); break;
+                            case 'Size': ns.size = parseNvmeCapacity(raw); break;
+                            case 'Capacity': ns.capacity = parseNvmeCapacity(raw); break;
+                            case 'Utilization': ns.used = parseNvmeCapacity(raw); break;
+                            case 'Formatted LBA Size':
+                                if (/^[0-9]+$/.test(raw) && Number(raw) > 0) ns.lba = raw;
+                                break;
+                            case 'IEEE EUI-64':
+                                if (/^[0-9a-f]{6} [0-9a-f]{10}$/i.test(raw) || /^[0-9a-f]{16}$/i.test(raw)) {
+                                    if (/[1-9a-f]/i.test(raw)) ns.eui = raw;
+                                }
+                                break;
+                        }
+                    }
+                    return {
+                        count: count ? count[1] : null,
+                        maxLink: maxLink ? maxLink[1].trim() : '',
+                        namespaces: Array.from(namespaces.values()).sort((a, b) => a.id - b.id)
+                    };
+                }
+
+                function formatNvmeLink(raw) {
+                    const match = (raw || '').trim().match(/^([0-9]+(?:\.[0-9]+)?)\s+GT\/s(?:\s+PCIe)?\s+x([0-9]+)$/i);
+                    if (!match || Number(match[1]) <= 0 || Number(match[2]) <= 0) return {text: raw || ''};
+                    const speed = Number(match[1]);
+                    const width = Number(match[2]);
+                    const generations = {'2.5': '1.0', '5': '2.0', '8': '3.0', '16': '4.0', '32': '5.0', '64': '6.0'};
+                    const gen = generations[speed];
+                    return {speed, width, text: gen ? 'PCIe ' + gen + ' x' + width : raw};
+                }
+
+                function renderNvmeDeviceInfo(nvme, health) {
+                    const encode = text => Ext.String.htmlEncode(String(text));
+                    const unknown = colorizeSsdHealth('无法获取', 'unknown');
+                    const format = text => text ? encode(text) : unknown;
+                    const model = nvme.Models[0];
+                    const capacity = (nvme.Capacitys[0] || '').replace(/ |,/gm, '');
+                    const info = nvme.Device_Info;
+                    const divider = '<div style="border-top:1px solid currentColor; opacity:0.25; margin:5px 0;"></div>';
+                    const groups = [
+                        ['<b>NVMe${x} 硬盘信息</b>', '型号: ' + format(model)].join('<br>'),
+                        ['总容量: ' + format(capacity), '命名空间数量 (Namespaces): ' + format(info.count)].join('<br>')
+                    ];
+
+                    for (const ns of info.namespaces) {
+                        const cap = ns.capacity;
+                        const used = ns.used;
+                        const valid = cap && cap.bytes > 0n && used && used.bytes <= cap.bytes;
+                        const pct = valid ? Number((used.bytes * 10000n + cap.bytes / 2n) / cap.bytes) / 100 : null;
+                        const state = pct === null ? 'unknown' : pct >= 90 ? 'critical' : pct >= 80 ? 'warning' : 'good';
+                        const amount = cap ? (valid && used.unit.toUpperCase() !== cap.unit.toUpperCase()
+                            ? used.amount + ' ' + used.unit + ' / ' + cap.amount + ' ' + cap.unit
+                            : (valid ? used.amount : '--') + ' / ' + cap.amount + ' ' + cap.unit) : '-- / --';
+                        const barStyle = pct === null
+                            ? 'width:100%; opacity:0.5; background:repeating-linear-gradient(135deg, transparent 0px, transparent 4px, ' + getSsdHealthColor(state) + ' 4px, ' + getSsdHealthColor(state) + ' 6px);'
+                            : 'width:' + pct + '%; background:' + getSsdHealthColor(state) + ';';
+                        const rows = [
+                            '命名空间' + ns.id + ' 使用量: ' + encode(amount) + ' [' + (pct === null ? unknown : colorizeSsdHealth(pct.toFixed(2) + '%', state)) + ']',
+                            '<div style="height:9px; margin:3px 0; background:rgba(128,128,128,0.2); border-radius:3px; overflow:hidden;"><div style="height:100%; ' + barStyle + '"></div></div>'
+                        ];
+                        if (ns.eui) rows.push('IEEE EUI-64: ' + encode(ns.eui));
+                        rows.push('逻辑块大小: ' + format(ns.lba ? ns.lba + 'B' : ''));
+                        groups.push(rows[0] + rows[1] + rows.slice(2).join('<br>'));
+                    }
+                    if (!info.namespaces.length) groups.push('命名空间详情: ' + unknown);
+
+                    const current = formatNvmeLink(nvme.PCIe_Links[0]);
+                    const maximum = formatNvmeLink(info.maxLink);
+                    const limited = Number.isFinite(current.speed) && Number.isFinite(maximum.speed) &&
+                        current.speed <= maximum.speed && current.width <= maximum.width &&
+                        (current.speed < maximum.speed || current.width < maximum.width);
+                    const link = [
+                        'NVMe 版本: ' + format(nvme.NVMe_Versions[0]),
+                        '连接速率: ' + (limited ? colorizeSsdHealth(current.text, 'warning') : format(current.text))
+                    ];
+                    if (limited) {
+                        link.push('<i class="fa fa-exclamation-circle warning"></i> ' +
+                            colorizeSsdHealth('当前连接低于设备支持的最大速率 ' + maximum.text, 'warning'));
+                    }
+                    groups.push(link.join('<br>'));
+                    groups.push(['序列号: ' + format(nvme.Serials[0]), '固件版本: ' + format(nvme.Firmwares[0])].join('<br>'));
+
+                    return '型号: <span style="cursor:help; white-space:nowrap;" data-qwidth="300" data-qtip="' +
+                        encode('<div style="white-space:nowrap;">' + groups.join(divider) + '</div>') + '">' + colorizeSsdHealth(model || '无法获取', model ? health.state : 'unknown') +
+                        ' | 容量: ' + format(capacity) + ' <i class="fa fa-info-circle info-blue"></i></span>';
                 }
 
                 function getSsdHealth(nvme) {
@@ -1032,7 +1138,7 @@ for x in {0..9}; do
                     let data = [];
                     let nvmeNumber = -1;
 
-                    let nvmes = value.matchAll(/(^(?:Model|Serial Number:|Firmware Version:|NVMe Version:|PCIe Link:|Total|Namespace|Temperature:|Available Spare:|Available Spare Threshold:|Percentage|Data|Power|Unsafe|Critical Warning:|Media and Data Integrity Errors:|Error Information Log Entries:|NVMe IO:)[\s\S]*)+/gm);
+                    let nvmes = value.matchAll(/(^(?:Model|Serial Number:|Firmware Version:|NVMe Version:|PCIe Link:|PCIe Max Link:|Number of Namespaces:|Total|Namespace|Temperature:|Available Spare:|Available Spare Threshold:|Percentage|Data|Power|Unsafe|Critical Warning:|Media and Data Integrity Errors:|Error Information Log Entries:|NVMe IO:)[\s\S]*)+/gm);
 
                     for (const nvme of nvmes) {
                         if (nvmeNumber === -1 || /Model Number:/.test(nvme[1])) {
@@ -1047,6 +1153,7 @@ for x in {0..9}; do
                                 Integrity_Errors: [],
                                 Error_Log_Entries: [],
                                 Capacitys: [],
+                                Device_Info: parseNvmeDeviceInfo(nvme[1]),
                                 Temperatures: [],
                                 Available_Spares: [],
                                 Available_Spare_Thresholds: [],
@@ -1157,16 +1264,7 @@ for x in {0..9}; do
 
                         const health = getSsdHealth(nvme);
 
-                        if (nvme.Models.length > 0) {
-                            output += colorizeSsdModel(nvme.Models[0], health.state);
-                        }
-
-                        if (nvme.Capacitys.length > 0) {
-                            output += ' | ';
-                            for (const nvmeCapacity of nvme.Capacitys) {
-                                output += \`容量: \${nvmeCapacity.replace(/ |,/gm, '')}\`;
-                            }
-                        }
+                        output += renderNvmeDeviceInfo(nvme, health);
                         output += '<br>';
 
                         if (nvme.Useds.length > 0) {
@@ -1203,17 +1301,6 @@ for x in {0..9}; do
 
                         output += renderNvmeIo();
 
-                        const identityInfo = [];
-                        if (nvme.Serials.length > 0) {  
-                            identityInfo.push(\`序列号: \${nvme.Serials[0]}\`);
-                        }
-                        if (nvme.Firmwares.length > 0) {
-                            identityInfo.push(\`固件版本: \${nvme.Firmwares[0]}\`);
-                        }
-                        if (identityInfo.length > 0) {
-                            output += \`<br>\${identityInfo.join(' | ')}\`;
-                        }
-
                         const powerInfo = [];
                         if (nvme.Cycles.length > 0) {
                             powerInfo.push(\`通电: \${nvme.Cycles[0].replace(/ |,/gm, '')}次\`);
@@ -1226,21 +1313,6 @@ for x in {0..9}; do
                         }
                         if (powerInfo.length > 0) {
                             output += \`<br>\${powerInfo.join(' | ')}\`;
-                        }
-
-                        const linkInfo = [];
-                        if (nvme.NVMe_Versions.length > 0) {
-                            linkInfo.push(\`NVMe版本: \${nvme.NVMe_Versions[0]}\`);
-                        }
-                        if (nvme.PCIe_Links.length > 0) {
-                            const pcie = nvme.PCIe_Links[0];
-                            const match = pcie.match(/^([\d.]+) GT\/s PCIe x(\d+)$/);
-                            const generations = {'2.5': '1.0', '5': '2.0', '8': '3.0', '16': '4.0', '32': '5.0', '64': '6.0'};
-                            const gen = match ? generations[parseFloat(match[1])] : null;
-                            linkInfo.push(gen ? \`连接速率: PCIe \${gen} x\${match[2]}\` : \`连接速率: \${pcie}\`);
-                        }
-                        if (linkInfo.length > 0) {
-                            output += \`<br>\${linkInfo.join(' | ')}\`;
                         }
 
                         output += '<br>' + renderSsdHealth(health);
@@ -1749,10 +1821,10 @@ calculate_height_increase() {
         total_lines=$((total_lines + core_freq_lines))
     fi
 
-    # itemId:nvme-status(NVMe硬盘): 固定7行每个
+    # itemId:nvme-status(NVMe硬盘): 固定5行每个
     local nvme_count=$(lsblk -d -o NAME | grep -c 'nvme[0-9]')
     if [ "$nvme_count" -gt 0 ]; then
-        local nvme_lines=$((nvme_count * 7))
+        local nvme_lines=$((nvme_count * 5))
         total_lines=$((total_lines + nvme_lines))
         module_count=$((module_count + nvme_count))
     fi
