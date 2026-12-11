@@ -537,7 +537,7 @@ cat > "$tmpf2" << 'EOF'
                     if (rpmNum < 3000) return `<span style="color:var(--pve-manager-status-medium); font-weight:bold;">${rpm}转/分钟</span>`;
                     return `<span style="color:var(--pve-manager-status-high); font-weight:bold;">${rpm}转/分钟</span>`;
                 }
-                value = value.replace(/Â/g, '');
+                value = value.replace(/Â/g, '').replace(/\r\n/g, '\n');
                 let data = [];
                 let cpus = value.matchAll(/^(?:coretemp-isa|k10temp-pci)-(\w{4})$\n.*?\n((?:Package|Core|Tctl)[\s\S]*?^\n)+/gm);
                 for (const cpu of cpus) {
@@ -558,14 +558,29 @@ cat > "$tmpf2" << 'EOF'
                     }
                 }
 
+                const blocks = value.split(/\n(?:[ \t]*\n)+/);
+                const gpuTemps = [];
+                const acpiTemps = [];
                 const pchTemps = [];
-                for (const block of value.split(/\r?\n[ \t]*\r?\n/)) {
-                    if (!/^pch_[a-z0-9_]+-virtual-\d+(?:\r?\n|$)/.test(block)) continue;
-                    for (const temp of block.matchAll(/^temp\d+:[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm)) {
-                        pchTemps.push(temp[1].replace(/^\+/, ''));
+
+                function collectTemps(block, pattern, temps) {
+                    for (const temp of block.matchAll(pattern)) {
+                        temps.push(temp[1].replace(/^\+/, ''));
                     }
                 }
-                let pchRendered = false;
+
+                const tempPattern = /^temp\d+:[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm;
+                for (const block of blocks) {
+                    const chip = block.split('\n', 1)[0];
+                    if (/^amdgpu-pci-\w+$/.test(chip)) {
+                        collectTemps(block, /^edge:[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm, gpuTemps);
+                    } else if (/^acpitz-acpi-\d+$/.test(chip)) {
+                        collectTemps(block, tempPattern, acpiTemps);
+                    } else if (/^pch_[a-z0-9_]+-virtual-\d+$/.test(chip)) {
+                        collectTemps(block, tempPattern, pchTemps);
+                    }
+                }
+                let nonCpuTempsRendered = false;
 
                 let output = '';
                 for (const [i, cpu] of data.entries()) {
@@ -575,61 +590,17 @@ cat > "$tmpf2" << 'EOF'
                         }
                     }
 
-                    let gpus = value.matchAll(/^amdgpu-pci-(\w*)$\n((?!edge:)[ \S]*?\n)*((?:edge)[\s\S]*?^\n)+/gm);
-                    for (const gpu of gpus) {
-                        let gpuNumber = 0;
-                        data[gpuNumber] = {
-                            edges: []
-                        };
-
-                        let edges = gpu[3].matchAll(/^edge:\s*\+([^°C ]+).*$/gm);
-                        for (const edge of edges) {
-                            data[gpuNumber]['edges'].push(edge[1]);
+                    if (!nonCpuTempsRendered) {
+                        if (gpuTemps.length > 0) {
+                            output += `核显: ${gpuTemps.map(colorizeGpuTemp).join(', ')} | `;
                         }
-
-                        for (const [k, gpu] of data.entries()) {
-                            if (gpu.edges.length > 0) {
-                                output += '核显: ';
-                                for (const edgeTemp of gpu.edges) {
-                                    output += `${colorizeGpuTemp(edgeTemp)}, `;
-                                }
-                                output = output.slice(0, -2);
-                                output += ' | ';
-                            } else {
-                                output = output.slice(0, -2);
-                            }
+                        if (acpiTemps.length > 0) {
+                            output += `主板: ${acpiTemps.map(colorizeAcpiTemp).join(', ')} | `;
                         }
-                    }
-
-                    let acpitzs = value.matchAll(/^acpitz-acpi-(\d*)$\n.*?\n((?:temp)[\s\S]*?^\n)+/gm);
-                    for (const acpitz of acpitzs) {
-                        let acpitzNumber = parseInt(acpitz[1], 10);
-                        data[acpitzNumber] = {
-                            acpisensors: []
-                        };
-
-                        let acpisensors = acpitz[2].matchAll(/^temp\d+:\s*\+([^°C ]+).*$/gm);
-                        for (const acpisensor of acpisensors) {
-                            data[acpitzNumber]['acpisensors'].push(acpisensor[1]);
+                        if (pchTemps.length > 0) {
+                            output += `PCH: ${pchTemps.map(colorizePchTemp).join(', ')} | `;
                         }
-
-                        for (const [k, acpitz] of data.entries()) {
-                            if (acpitz.acpisensors.length > 0) {
-                                output += '主板: ';
-                                for (const acpiTemp of acpitz.acpisensors) {
-                                    output += `${colorizeAcpiTemp(acpiTemp)}, `;
-                                }
-                                output = output.slice(0, -2);
-                                output += ' | ';
-                            } else {
-                                output = output.slice(0, -2);
-                            }
-                        }
-                    }
-
-                    if (!pchRendered && pchTemps.length > 0) {
-                        output += `PCH: ${pchTemps.map(colorizePchTemp).join(', ')} | `;
-                        pchRendered = true;
+                        nonCpuTempsRendered = true;
                     }
 
                     let FunStates = value.matchAll(/^(?:[a-zA-z]{2,3}\d{4}|dell_smm)-isa-(\w{4})$\n((?![ \S]+: *\d+ +RPM)[ \S]*?\n)*((?:[ \S]+: *\d+ RPM)[\s\S]*?^\n)+/gm);
