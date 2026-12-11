@@ -562,6 +562,13 @@ cat > "$tmpf2" << 'EOF'
                 const gpuTemps = [];
                 const acpiTemps = [];
                 const pchTemps = [];
+                const fans = {
+                    cpu: [],
+                    motherboard: [],
+                    pump: [],
+                    system: [],
+                    hasReadings: false
+                };
 
                 function collectTemps(block, pattern, temps) {
                     for (const temp of block.matchAll(pattern)) {
@@ -578,9 +585,26 @@ cat > "$tmpf2" << 'EOF'
                         collectTemps(block, tempPattern, acpiTemps);
                     } else if (/^pch_[a-z0-9_]+-virtual-\d+$/.test(chip)) {
                         collectTemps(block, tempPattern, pchTemps);
+                    } else if (/^(?:[a-zA-Z]{2,3}\d{4}|dell_smm)-isa-\w{4}$/.test(chip)) {
+                        for (const fan of block.matchAll(/^([^:\n]+):[ \t]*(\d+)[ \t]+RPM\b/gm)) {
+                            const label = fan[1].toLowerCase();
+                            const rpm = fan[2];
+                            fans.hasReadings = true;
+                            if (Number(rpm) === 0) continue;
+
+                            if (label.includes('pump') || label.includes('opt')) {
+                                fans.pump.push(rpm);
+                            } else if (label.includes('cpu') || label.includes('processor')) {
+                                fans.cpu.push(rpm);
+                            } else if (label.includes('motherboard')) {
+                                fans.motherboard.push(rpm);
+                            } else {
+                                fans.system.push(rpm);
+                            }
+                        }
                     }
                 }
-                let nonCpuTempsRendered = false;
+                let nonCpuSensorsRendered = false;
 
                 let output = '';
                 for (const [i, cpu] of data.entries()) {
@@ -590,7 +614,7 @@ cat > "$tmpf2" << 'EOF'
                         }
                     }
 
-                    if (!nonCpuTempsRendered) {
+                    if (!nonCpuSensorsRendered) {
                         if (gpuTemps.length > 0) {
                             output += `核显: ${gpuTemps.map(colorizeGpuTemp).join(', ')} | `;
                         }
@@ -600,87 +624,28 @@ cat > "$tmpf2" << 'EOF'
                         if (pchTemps.length > 0) {
                             output += `PCH: ${pchTemps.map(colorizePchTemp).join(', ')} | `;
                         }
-                        nonCpuTempsRendered = true;
+                        const fanItems = [];
+                        if (fans.cpu.length > 0) {
+                            fanItems.push(`CPU-${fans.cpu.map(colorizeFanRpm).join(', ')}`);
+                        }
+                        if (fans.motherboard.length > 0) {
+                            fanItems.push(`主板-${fans.motherboard.map(colorizeFanRpm).join(', ')}`);
+                        }
+                        if (fans.pump.length > 0) {
+                            fanItems.push(`水冷-${fans.pump.map(colorizeFanRpm).join(', ')}`);
+                        }
+                        if (fans.system.length > 0) {
+                            const prefix = fans.cpu.length > 0 || fans.pump.length > 0 ? '系统-' : '';
+                            fanItems.push(prefix + fans.system.map(colorizeFanRpm).join(', '));
+                        }
+                        if (fanItems.length > 0) {
+                            output += `风扇: ${fanItems.join(', ')} | `;
+                        } else if (fans.hasReadings) {
+                            output += '风扇: 停转 | ';
+                        }
+                        nonCpuSensorsRendered = true;
                     }
 
-                    let FunStates = value.matchAll(/^(?:[a-zA-z]{2,3}\d{4}|dell_smm)-isa-(\w{4})$\n((?![ \S]+: *\d+ +RPM)[ \S]*?\n)*((?:[ \S]+: *\d+ RPM)[\s\S]*?^\n)+/gm);
-                    for (const FunState of FunStates) {
-                        let FanNumber = 0;
-                        data[FanNumber] = {
-                            rotationals: [],
-                            cpufans: [],
-                            motherboardfans: [],
-                            pumpfans: [],
-                            systemfans: []
-                        };
-
-                        let rotationals = FunState[3].match(/^([ \S]+: *[0-9]\d* +RPM)[ \S]*?$/gm);
-                        for (const rotational of rotationals) {
-                            if (rotational.toLowerCase().indexOf("pump") !== -1 || rotational.toLowerCase().indexOf("opt") !== -1){
-                                let pumpfans = rotational.matchAll(/^[ \S]+: *([1-9]\d*) +RPM[ \S]*?$/gm);
-                                for (const pumpfan of pumpfans) {
-                                    data[FanNumber]['pumpfans'].push(pumpfan[1]);
-                                }
-                            } else if (rotational.toLowerCase().indexOf("cpu") !== -1 || rotational.toLowerCase().indexOf("processor") !== -1){
-                                let cpufans = rotational.matchAll(/^[ \S]+: *([1-9]\d*) +RPM[ \S]*?$/gm);
-                                for (const cpufan of cpufans) {
-                                    data[FanNumber]['cpufans'].push(cpufan[1]);
-                                }
-                            } else if (rotational.toLowerCase().indexOf("motherboard") !== -1){
-                                let motherboardfans = rotational.matchAll(/^[ \S]+: *([1-9]\d*) +RPM[ \S]*?$/gm);
-                                for (const motherboardfan of motherboardfans) {
-                                    data[FanNumber]['motherboardfans'].push(motherboardfan[1]);
-                                }
-                            }  else {
-                                let systemfans = rotational.matchAll(/^[ \S]+: *([1-9]\d*) +RPM[ \S]*?$/gm);
-                                for (const systemfan of systemfans) {
-                                    data[FanNumber]['systemfans'].push(systemfan[1]);
-                                }
-                            }
-                        }
-
-                        for (const [j, FunState] of data.entries()) {
-                            if (FunState.cpufans.length > 0 || FunState.motherboardfans.length > 0 || FunState.pumpfans.length > 0 || FunState.systemfans.length > 0) {
-                                output += '风扇: ';
-                                if (FunState.cpufans.length > 0) {
-                                    output += 'CPU-';
-                                    for (const cpufan_value of FunState.cpufans) {
-                                        output += `${colorizeFanRpm(cpufan_value)}, `;
-                                    }
-                                }
-
-                                if (FunState.motherboardfans.length > 0) {
-                                    output += '主板-';
-                                    for (const motherboardfan_value of FunState.motherboardfans) {
-                                        output += `${colorizeFanRpm(motherboardfan_value)}, `;
-                                    }
-                                }
-
-                                if (FunState.pumpfans.length > 0) {
-                                    output += '水冷-';
-                                    for (const pumpfan_value of FunState.pumpfans) {
-                                        output += `${colorizeFanRpm(pumpfan_value)}, `;
-                                    }
-                                }
-
-                                if (FunState.systemfans.length > 0) {
-                                    if (FunState.cpufans.length > 0 || FunState.pumpfans.length > 0) {
-                                        output += '系统-';
-                                    }
-                                    for (const systemfan_value of FunState.systemfans) {
-                                        output += `${colorizeFanRpm(systemfan_value)}, `;
-                                    }
-                                }
-                                output = output.slice(0, -2);
-                                output += ' | ';
-                            } else if (FunState.cpufans.length == 0 && FunState.pumpfans.length == 0 && FunState.systemfans.length == 0) {
-                                output += ' 风扇: 停转';
-                                output += ' | ';
-                            } else {
-                                output = output.slice(0, -2);
-                            }
-                        }
-                    }
                     output = output.replace(/ \| $/, '');
 
                     if (cpu.cores.length > 1) {
