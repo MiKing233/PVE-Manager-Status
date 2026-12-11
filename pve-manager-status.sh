@@ -710,27 +710,19 @@ cat > "$tmpf2" << 'EOF'
                             }
                         }
                     }
-                    output = output.slice(0, -2);
+                    output = output.replace(/ \| $/, '');
 
                     if (cpu.cores.length > 1) {
-                        output += '\n';
-                        for (j = 1;j < cpu.cores.length;) {
-                            for (const coreTemp of cpu.cores) {
-                                output += `${coreTemp} | `;
-                                j++;
-                                if ((j-1) % 4 == 0){
-                                    output = output.slice(0, -2);
-                                    output += '\n';
-                                }
-                            }
+                        const coreLines = [];
+                        for (let i = 0; i < cpu.cores.length; i += 4) {
+                            coreLines.push(cpu.cores.slice(i, i + 4).join(' | '));
                         }
-                        output = output.slice(0, -2);
+                        output += '\n' + coreLines.join('\n');
                     }
                     output += '\n';
                 }
 
-                output = output.slice(0, -2);
-                return output.replace(/\n/g, '<br>');
+                return output.replace(/\n$/, '').replace(/\n/g, '<br>');
             }
         },
         {
