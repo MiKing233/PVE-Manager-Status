@@ -538,26 +538,7 @@ cat > "$tmpf2" << 'EOF'
                     return `<span style="color:var(--pve-manager-status-high); font-weight:bold;">${rpm}转/分钟</span>`;
                 }
                 value = value.replace(/Â/g, '').replace(/\r\n/g, '\n');
-                let data = [];
-                let cpus = value.matchAll(/^(?:coretemp-isa|k10temp-pci)-(\w{4})$\n.*?\n((?:Package|Core|Tctl)[\s\S]*?^\n)+/gm);
-                for (const cpu of cpus) {
-                    let cpuNumber = parseInt(cpu[1], 10);
-                    data[cpuNumber] = {
-                        packages: [],
-                        cores: []
-                    };
-
-                    let packages = cpu[2].matchAll(/^(?:Package id \d+|Tctl):\s*\+([^°C ]+).*$/gm);
-                    for (const package of packages) {
-                        data[cpuNumber]['packages'].push(package[1]);
-                    }
-                    let cores = cpu[2].matchAll(/^Core (\d+):\s*\+([^°C ]+).*$/gm);
-                    for (const core of cores) {
-                        var corecombi = `核心 ${core[1]}: ${colorizeCpuTemp(core[2])}`
-                        data[cpuNumber]['cores'].push(corecombi);
-                    }
-                }
-
+                const cpuData = [];
                 const blocks = value.split(/\n(?:[ \t]*\n)+/);
                 const gpuTemps = [];
                 const acpiTemps = [];
@@ -579,7 +560,26 @@ cat > "$tmpf2" << 'EOF'
                 const tempPattern = /^temp\d+:[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm;
                 for (const block of blocks) {
                     const chip = block.split('\n', 1)[0];
-                    if (/^amdgpu-pci-\w+$/.test(chip)) {
+                    if (/^(?:coretemp-isa|k10temp-pci)-[0-9a-fA-F]{4}$/.test(chip)) {
+                        const cpu = {
+                            chip: chip,
+                            id: null,
+                            packages: [],
+                            cores: []
+                        };
+                        if (chip.startsWith('coretemp-isa-')) {
+                            const packageId = block.match(/^Package id (\d+):/m);
+                            if (packageId) cpu.id = Number(packageId[1]);
+                        }
+                        collectTemps(block, /^(?:Package id \d+|Tctl):[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm, cpu.packages);
+                        for (const core of block.matchAll(/^Core (\d+):[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm)) {
+                            cpu.cores.push({
+                                id: Number(core[1]),
+                                temp: core[2].replace(/^\+/, '')
+                            });
+                        }
+                        cpuData.push(cpu);
+                    } else if (/^amdgpu-pci-\w+$/.test(chip)) {
                         collectTemps(block, /^edge:[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm, gpuTemps);
                     } else if (/^acpitz-acpi-\d+$/.test(chip)) {
                         collectTemps(block, tempPattern, acpiTemps);
@@ -604,13 +604,23 @@ cat > "$tmpf2" << 'EOF'
                         }
                     }
                 }
+                cpuData.sort((a, b) => a.chip.localeCompare(b.chip));
+                const usedCpuIds = new Set(cpuData.filter(cpu => cpu.id !== null).map(cpu => cpu.id));
+                let nextCpuId = 0;
+                for (const cpu of cpuData) {
+                    if (cpu.id !== null) continue;
+                    while (usedCpuIds.has(nextCpuId)) nextCpuId++;
+                    cpu.id = nextCpuId++;
+                }
+                cpuData.sort((a, b) => a.id - b.id);
+
                 let nonCpuSensorsRendered = false;
 
                 let output = '';
-                for (const [i, cpu] of data.entries()) {
+                for (const cpu of cpuData) {
                     if (cpu.packages.length > 0) {
                         for (const packageTemp of cpu.packages) {
-                            output += `CPU ${i}: ${colorizeCpuTemp(packageTemp)} | `;
+                            output += `CPU ${cpu.id}: ${colorizeCpuTemp(packageTemp)} | `;
                         }
                     }
 
@@ -651,7 +661,9 @@ cat > "$tmpf2" << 'EOF'
                     if (cpu.cores.length > 1) {
                         const coreLines = [];
                         for (let i = 0; i < cpu.cores.length; i += 4) {
-                            coreLines.push(cpu.cores.slice(i, i + 4).join(' | '));
+                            coreLines.push(cpu.cores.slice(i, i + 4).map(core =>
+                                `核心 ${core.id}: ${colorizeCpuTemp(core.temp)}`
+                            ).join(' | '));
                         }
                         output += '\n' + coreLines.join('\n');
                     }
