@@ -537,18 +537,21 @@ cat > "$tmpf2" << 'EOF'
                     if (rpmNum < 3000) return `<span style="color:var(--pve-manager-status-medium); font-weight:bold;">${rpm}转/分钟</span>`;
                     return `<span style="color:var(--pve-manager-status-high); font-weight:bold;">${rpm}转/分钟</span>`;
                 }
+                if (typeof value !== 'string' || !value) return '';
                 value = value.replace(/Â/g, '').replace(/\r\n/g, '\n');
-                const cpuData = [];
-                const blocks = value.split(/\n(?:[ \t]*\n)+/);
-                const gpuTemps = [];
-                const acpiTemps = [];
-                const pchTemps = [];
-                const fans = {
+                const blocks = value.split(/(?:^|\n)(?:[ \t]*\n)+/);
+                const sensorData = {
                     cpu: [],
-                    motherboard: [],
-                    pump: [],
-                    system: [],
-                    hasReadings: false
+                    gpu: [],
+                    acpi: [],
+                    pch: [],
+                    fans: {
+                        cpu: [],
+                        motherboard: [],
+                        pump: [],
+                        system: [],
+                        hasReadings: false
+                    }
                 };
 
                 function collectTemps(block, pattern, temps) {
@@ -578,14 +581,15 @@ cat > "$tmpf2" << 'EOF'
                                 temp: core[2].replace(/^\+/, '')
                             });
                         }
-                        cpuData.push(cpu);
+                        sensorData.cpu.push(cpu);
                     } else if (/^amdgpu-pci-\w+$/.test(chip)) {
-                        collectTemps(block, /^edge:[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm, gpuTemps);
+                        collectTemps(block, /^edge:[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm, sensorData.gpu);
                     } else if (/^acpitz-acpi-\d+$/.test(chip)) {
-                        collectTemps(block, tempPattern, acpiTemps);
+                        collectTemps(block, tempPattern, sensorData.acpi);
                     } else if (/^pch_[a-z0-9_]+-virtual-\d+$/.test(chip)) {
-                        collectTemps(block, tempPattern, pchTemps);
+                        collectTemps(block, tempPattern, sensorData.pch);
                     } else if (/^(?:[a-zA-Z]{2,3}\d{4}|dell_smm)-isa-\w{4}$/.test(chip)) {
+                        const fans = sensorData.fans;
                         for (const fan of block.matchAll(/^([^:\n]+):[ \t]*(\d+)[ \t]+RPM\b/gm)) {
                             const label = fan[1].toLowerCase();
                             const rpm = fan[2];
@@ -604,6 +608,7 @@ cat > "$tmpf2" << 'EOF'
                         }
                     }
                 }
+                const { cpu: cpuData, gpu: gpuTemps, acpi: acpiTemps, pch: pchTemps, fans } = sensorData;
                 cpuData.sort((a, b) => a.chip.localeCompare(b.chip));
                 const usedCpuIds = new Set(cpuData.filter(cpu => cpu.id !== null).map(cpu => cpu.id));
                 let nextCpuId = 0;
@@ -614,63 +619,57 @@ cat > "$tmpf2" << 'EOF'
                 }
                 cpuData.sort((a, b) => a.id - b.id);
 
-                let nonCpuSensorsRendered = false;
-
-                let output = '';
+                const mainItems = [];
                 for (const cpu of cpuData) {
-                    if (cpu.packages.length > 0) {
-                        for (const packageTemp of cpu.packages) {
-                            output += `CPU ${cpu.id}: ${colorizeCpuTemp(packageTemp)} | `;
-                        }
+                    for (const packageTemp of cpu.packages) {
+                        mainItems.push(`CPU ${cpu.id}: ${colorizeCpuTemp(packageTemp)}`);
                     }
-
-                    if (!nonCpuSensorsRendered) {
-                        if (gpuTemps.length > 0) {
-                            output += `核显: ${gpuTemps.map(colorizeGpuTemp).join(', ')} | `;
-                        }
-                        if (acpiTemps.length > 0) {
-                            output += `主板: ${acpiTemps.map(colorizeAcpiTemp).join(', ')} | `;
-                        }
-                        if (pchTemps.length > 0) {
-                            output += `PCH: ${pchTemps.map(colorizePchTemp).join(', ')} | `;
-                        }
-                        const fanItems = [];
-                        if (fans.cpu.length > 0) {
-                            fanItems.push(`CPU-${fans.cpu.map(colorizeFanRpm).join(', ')}`);
-                        }
-                        if (fans.motherboard.length > 0) {
-                            fanItems.push(`主板-${fans.motherboard.map(colorizeFanRpm).join(', ')}`);
-                        }
-                        if (fans.pump.length > 0) {
-                            fanItems.push(`水冷-${fans.pump.map(colorizeFanRpm).join(', ')}`);
-                        }
-                        if (fans.system.length > 0) {
-                            const prefix = fans.cpu.length > 0 || fans.pump.length > 0 ? '系统-' : '';
-                            fanItems.push(prefix + fans.system.map(colorizeFanRpm).join(', '));
-                        }
-                        if (fanItems.length > 0) {
-                            output += `风扇: ${fanItems.join(', ')} | `;
-                        } else if (fans.hasReadings) {
-                            output += '风扇: 停转 | ';
-                        }
-                        nonCpuSensorsRendered = true;
-                    }
-
-                    output = output.replace(/ \| $/, '');
-
-                    if (cpu.cores.length > 1) {
-                        const coreLines = [];
-                        for (let i = 0; i < cpu.cores.length; i += 4) {
-                            coreLines.push(cpu.cores.slice(i, i + 4).map(core =>
-                                `核心 ${core.id}: ${colorizeCpuTemp(core.temp)}`
-                            ).join(' | '));
-                        }
-                        output += '\n' + coreLines.join('\n');
-                    }
-                    output += '\n';
+                }
+                if (gpuTemps.length > 0) {
+                    mainItems.push(`核显: ${gpuTemps.map(colorizeGpuTemp).join(', ')}`);
+                }
+                if (acpiTemps.length > 0) {
+                    mainItems.push(`主板: ${acpiTemps.map(colorizeAcpiTemp).join(', ')}`);
+                }
+                if (pchTemps.length > 0) {
+                    mainItems.push(`PCH: ${pchTemps.map(colorizePchTemp).join(', ')}`);
+                }
+                const fanItems = [];
+                if (fans.cpu.length > 0) {
+                    fanItems.push(`CPU-${fans.cpu.map(colorizeFanRpm).join(', ')}`);
+                }
+                if (fans.motherboard.length > 0) {
+                    fanItems.push(`主板-${fans.motherboard.map(colorizeFanRpm).join(', ')}`);
+                }
+                if (fans.pump.length > 0) {
+                    fanItems.push(`水冷-${fans.pump.map(colorizeFanRpm).join(', ')}`);
+                }
+                if (fans.system.length > 0) {
+                    const prefix = fans.cpu.length > 0 || fans.pump.length > 0 ? '系统-' : '';
+                    fanItems.push(prefix + fans.system.map(colorizeFanRpm).join(', '));
+                }
+                if (fanItems.length > 0) {
+                    mainItems.push(`风扇: ${fanItems.join(', ')}`);
+                } else if (fans.hasReadings) {
+                    mainItems.push('风扇: 停转');
                 }
 
-                return output.replace(/\n$/, '').replace(/\n/g, '<br>');
+                const lines = [];
+                if (mainItems.length > 0) {
+                    lines.push(mainItems.join(' | '));
+                }
+                const multiCpu = cpuData.filter(cpu => cpu.packages.length > 0 || cpu.cores.length > 1).length > 1;
+                for (const cpu of cpuData) {
+                    if (cpu.cores.length <= 1) continue;
+                    for (let i = 0; i < cpu.cores.length; i += 4) {
+                        const prefix = multiCpu && i === 0 ? `CPU ${cpu.id} / ` : '';
+                        lines.push(prefix + cpu.cores.slice(i, i + 4).map(core =>
+                            `核心 ${core.id}: ${colorizeCpuTemp(core.temp)}`
+                        ).join(' | '));
+                    }
+                }
+
+                return lines.join('<br>');
             }
         },
         {
@@ -1851,12 +1850,19 @@ calculate_height_increase() {
     # itemId:sensors(传感器): 主信息固定1行
     total_lines=$((total_lines + 1))
     module_count=$((module_count + 1))
-    # 使用 sensors 命令输出根据核心数量计算额外行数
-    local core_temp_count=$(sudo sensors 2>/dev/null | grep -c '^Core')
-    if [ "$core_temp_count" -gt 1 ]; then
-        local sensor_core_lines=$(((core_temp_count + 4 - 1) / 4))
-        total_lines=$((total_lines + sensor_core_lines))
-    fi
+    # 按 CPU 传感器区块分别计算核心温度行数
+    local sensor_core_lines=$(sudo sensors 2>/dev/null | awk '
+        BEGIN { RS = "\n([ \t\r]*\n)+"; FS = "\n" }
+        { gsub(/Â|\r/, ""); sub(/^[ \t]*\n/, "") }
+        $1 ~ /^(coretemp-isa|k10temp-pci)-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]$/ {
+            cores = 0
+            for (i = 2; i <= NF; i++)
+                if ($i ~ /^Core [0-9]+:[ \t]*[+-]?[0-9]+(\.[0-9]+)?[ \t]*°C/) cores++
+            if (cores > 1) lines += int((cores + 3) / 4)
+        }
+        END { print lines + 0 }
+    ')
+    total_lines=$((total_lines + sensor_core_lines))
 
     # itemId:corefreq(核心频率): 无固定行
     module_count=$((module_count + 1))
