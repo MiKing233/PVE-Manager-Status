@@ -832,7 +832,7 @@ for x in {0..9}; do
                     const divider = '<div style="border-top:1px solid currentColor; opacity:0.25; margin:5px 0;"></div>';
                     const groups = [
                         ['<b>NVMe${x} 硬盘信息</b>', '型号: ' + format(model)].join('<br>'),
-                        ['总容量: ' + format(capacity), '命名空间数量 (Namespaces): ' + format(info.count)].join('<br>')
+                        ['总容量: ' + format(capacity), '命名空间数量 (Namespace): ' + format(info.count)].join('<br>')
                     ];
 
                     for (const ns of info.namespaces) {
@@ -868,12 +868,12 @@ for x in {0..9}; do
                     ];
                     if (limited) {
                         link.push('<i class="fa fa-exclamation-circle warning"></i> ' +
-                            colorizeSsdHealth('当前连接低于设备支持的最大速率 ' + maximum.text, 'warning'));
+                            colorizeSsdHealth('低于硬盘所支持的最大速率 ' + maximum.text, 'warning'));
                     }
                     groups.push(link.join('<br>'));
                     groups.push(['序列号: ' + format(nvme.Serials[0]), '固件版本: ' + format(nvme.Firmwares[0])].join('<br>'));
 
-                    return '型号: <span style="cursor:help; white-space:nowrap;" data-qwidth="300" data-qtip="' +
+                    return '型号: <span style="cursor:help; white-space:nowrap;" data-qwidth="260" data-qtip="' +
                         encode('<div style="white-space:nowrap;">' + groups.join(divider) + '</div>') + '">' + colorizeSsdHealth(model || '无法获取', model ? health.state : 'unknown') +
                         ' | 容量: ' + format(capacity) + ' <i class="fa fa-info-circle info-blue"></i></span>';
                 }
@@ -1343,7 +1343,7 @@ for x in {0..9}; do
                             }
                         }
 
-                        output += ' | 负载: ' + formatIo(io.load, '%', colorizeSsdLoad);
+                        output += ' | 活跃: ' + formatIo(io.load, '%', colorizeSsdLoad);
                         output += '<br>';
 
                         output += renderNvmeIo();
