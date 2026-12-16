@@ -383,6 +383,7 @@ cat >> "$tmpf1" << 'EOF'
 
         my $pms_nvme_io = sub {
             my ($controller) = @_;
+            return '' unless $controller =~ /^nvme[0-9]+$/ && -c "/dev/$controller";
             my $namespaces = $pms_namespaces{$controller} // {devices => {}, complete => 0};
             my $output = '';
             if (defined($pms_boot) && $pms_boot =~ /^[0-9a-f-]{36}$/ && defined($pms_time)) {
@@ -1437,61 +1438,34 @@ for x in {0..9}; do
                         output += renderNvmeDeviceInfo(nvme, health);
                         output += '<br>';
 
-                        if (nvme.Useds.length > 0) {
-                            for (const nvmeUsed of nvme.Useds) {
-                                output += \`寿命: \${colorizeSsdLife(100-Number(nvmeUsed))} \`;
-                                if (nvme.Reads.length > 0) {
-                                    output += '(';
-                                    for (const nvmeRead of nvme.Reads) {
-                                        output += \`已读 \${nvmeRead.replace(/ |,/gm, '')}\`;
-                                        output += ')';
-                                    }
-                                }
-
-                                if (nvme.Writtens.length > 0) {
-                                    output = output.slice(0, -1);
-                                    output += ', ';
-                                    for (const nvmeWritten of nvme.Writtens) {
-                                        output += \`已写 \${nvmeWritten.replace(/ |,/gm, '')}\`;
-                                    }
-                                    output += ')';
-                                }
-                            }
-                        }
-
-                        if (nvme.Temperatures.length > 0) {
-                            output += ' | ';
-                            for (const nvmeTemperature of nvme.Temperatures) {
-                                output += \`温度: \${colorizeSsdTemp(nvmeTemperature)}\`;
-                            }
-                        }
+                        const countPattern = /^(?:[0-9]+|[0-9]{1,3}(?:[ ,][0-9]{3})+)$/;
+                        const volumePattern = /^[0-9]+(?:\.[0-9]+)?[ \t]*[kMGTPEZY]?B$/i;
+                        const formatSmartValue = (values, pattern, unit = '', renderer = value => value + unit) => {
+                            const value = (values[0] ?? '').trim();
+                            return pattern.test(value) ? renderer(value.replace(/[ ,\t]/g, ''))
+                                : colorizeSsdHealth('--' + unit, 'unknown');
+                        };
+                        const life = formatSmartValue(nvme.Useds, /^[0-9]{1,3}$/, '%', used => colorizeSsdLife(100 - Number(used)));
+                        const readTotal = formatSmartValue(nvme.Reads, volumePattern);
+                        const writeTotal = formatSmartValue(nvme.Writtens, volumePattern);
+                        const temperature = formatSmartValue(nvme.Temperatures, /^[0-9]+$/, '°C', colorizeSsdTemp);
+                        output += '寿命: ' + life + ' (已读 ' + readTotal + ', 已写 ' + writeTotal + ') | 温度: ' + temperature;
 
                         output += ' | 活跃: ' + formatIo(io.summary.load, '%', colorizeSsdLoad);
                         output += '<br>';
 
                         output += renderNvmeIo();
 
-                        const powerInfo = [];
-                        if (nvme.Cycles.length > 0) {
-                            powerInfo.push(\`通电: \${nvme.Cycles[0].replace(/ |,/gm, '')}次\`);
-                        }
-                        if (nvme.Shutdowns.length > 0) {
-                            powerInfo.push(\`不安全断电: \${nvme.Shutdowns[0].replace(/ |,/gm, '')}次\`);
-                        }
-                        if (nvme.Hours.length > 0) {
-                            powerInfo.push(\`累计: \${nvme.Hours[0].replace(/ |,/gm, '')}小时\`);
-                        }
-                        if (powerInfo.length > 0) {
-                            output += \`<br>\${powerInfo.join(' | ')}\`;
-                        }
+                        output += '<br>通电: ' + formatSmartValue(nvme.Cycles, countPattern, '次') +
+                            ' | 不安全断电: ' + formatSmartValue(nvme.Shutdowns, countPattern, '次') +
+                            ' | 累计: ' + formatSmartValue(nvme.Hours, countPattern, '小时');
 
                         output += '<br>' + renderSsdHealth(health);
                     }
                     return output || renderSsdHealth(getSsdHealth({}));
 
                 } else {
-                    return '提示: 未安装 NVMe硬盘 或已直通 NVMe 控制器!<br>' +
-                        renderSsdHealth(getSsdHealth({}));
+                    return '提示: 未安装 NVMe硬盘 或已直通 NVMe 控制器!';
                 }
             },
         },
