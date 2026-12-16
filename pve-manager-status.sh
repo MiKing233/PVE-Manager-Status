@@ -310,15 +310,55 @@ cat >> "$tmpf1" << 'EOF'
             return $line;
         };
 
-        my $pms_boot = $pms_read_line->('/proc/sys/kernel/random/boot_id');
-        my %pms_diskseq;
+        my $pms_nvme_namespaces = sub {
+            my ($controller) = @_;
+            # 透過控制器的 sysfs 目錄枚舉 Linux 可見的 Namespace
+            my %devices;
+            my $complete = 1;
+            my $dir = "/sys/class/nvme/$controller";
+            if (opendir my $dh, $dir) {
+                for my $name (sort readdir $dh) {
+                    if ($name =~ /^nvme[0-9]+c[0-9]+n[0-9]+$/) {
+                        $complete = 0; # Native Multipath 需獨立處理
+                        next;
+                    }
+                    next unless $name =~ /^nvme[0-9]+n[0-9]+$/;
+                    my $id = $pms_read_line->("$dir/$name/nsid");
+                    if (!defined($id) || $id !~ /^[1-9][0-9]*$/ || $id > 4294967294 || exists $devices{$id}) {
+                        $complete = 0;
+                        next;
+                    }
+                    $devices{$id} = $name;
+                }
+                closedir $dh;
+            } else {
+                $complete = 0;
+            }
 
-        for my $path (glob('/sys/block/nvme*n1')) {
-            my ($name) = $path =~ m{/((?:nvme)[0-9]+n1)$};
-            next unless defined $name;
-            my $seq = $pms_read_line->("$path/diskseq");
-            $pms_diskseq{$name} = $seq if defined($seq) && $seq =~ /^[0-9]+$/;
+            $complete = 0 unless keys %devices;
+            return {devices => \%devices, complete => $complete};
+        };
+
+        my %pms_namespaces;
+        my %pms_diskseq;
+        for my $controller (map { "nvme$_" } 0..9) {
+            next unless -c "/dev/$controller";
+            my $info = $pms_namespaces{$controller} = $pms_nvme_namespaces->($controller);
+            my $devices = $info->{devices};
+            for my $id (keys %$devices) {
+                my $name = $devices->{$id};
+                # 避免重複統計共用的區塊裝置
+                if (exists $pms_diskseq{$name}) {
+                    $pms_diskseq{$name} = undef;
+                    next;
+                }
+                my $seq = $pms_read_line->("/sys/block/$name/diskseq");
+                $pms_diskseq{$name} = defined($seq) && $seq =~ /^[0-9]+$/
+                    ? [$controller, $id, $seq] : undef;
+            }
         }
+
+        my $pms_boot = $pms_read_line->('/proc/sys/kernel/random/boot_id');
 
         my $pms_time = eval {
             require Time::HiRes;
@@ -328,16 +368,32 @@ cat >> "$tmpf1" << 'EOF'
         if (defined($pms_boot) && $pms_boot =~ /^[0-9a-f-]{36}$/ && defined($pms_time) && open(my $stats, '<', '/proc/diskstats')) {
             while (my $line = <$stats>) {
                 my (undef, undef, $name, @fields) = split ' ', $line;
-                next unless defined($name) && exists $pms_diskseq{$name};
-                next unless @fields >= 11 && !grep { $_ !~ /^[0-9]+$/ } @fields;
-
+                next unless defined($name) && defined($pms_diskseq{$name});
+                my ($controller, $id, $expected_seq) = @{$pms_diskseq{$name}};
                 my $seq = $pms_read_line->("/sys/block/$name/diskseq");
-                next unless defined($seq) && $seq eq $pms_diskseq{$name};
+                my $nsid = $pms_read_line->("/sys/class/nvme/$controller/$name/nsid");
+                next unless defined($seq) && $seq eq $expected_seq && defined($nsid) && $nsid eq $id;
 
-                $pms_io_samples{$name} = join(' ', 'NVMe IO:', $pms_boot, $seq, $name, $pms_time, @fields) . "\n";
+                # 個別計數器無效時仍保留原有欄位位置
+                my @counters = map { /^[0-9]+$/ ? $_ : '-' } @fields;
+                $pms_io_samples{$controller}{$id} = join(' ', 'NVMe IO:', $id, $seq, $name, @counters) . "\n";
             }
             close $stats;
         }
+
+        my $pms_nvme_io = sub {
+            my ($controller) = @_;
+            my $namespaces = $pms_namespaces{$controller} // {devices => {}, complete => 0};
+            my $output = '';
+            if (defined($pms_boot) && $pms_boot =~ /^[0-9a-f-]{36}$/ && defined($pms_time)) {
+                $output .= join(' ', 'NVMe IO: sample', $pms_boot, $pms_time) . "\n";
+            }
+            for my $id (sort { $a <=> $b } keys %{$namespaces->{devices}}) {
+                # 採樣資料缺失時仍保留對應的 Namespace 分組
+                $output .= $pms_io_samples{$controller}{$id} // "NVMe IO: $id unavailable\n";
+            }
+            return $output;
+        };
 
         my $pms_nvme_info = sub {
             my ($controller) = @_;
@@ -357,32 +413,10 @@ cat >> "$tmpf1" << 'EOF'
                 close $fh; # smartctl -a may return nonzero for valid SMART warnings.
             }
 
-            # Enumerate Linux-visible namespaces through the controller's own sysfs directory.
-            my %devices;
-            my $complete = 1;
-            my $dir = "/sys/class/nvme/$controller";
-            if (opendir my $dh, $dir) {
-                for my $name (sort readdir $dh) {
-                    if ($name =~ /^nvme[0-9]+c[0-9]+n[0-9]+$/) {
-                        $complete = 0; # Native multipath needs separate handling.
-                        next;
-                    }
-                    next unless $name =~ /^nvme[0-9]+n[0-9]+$/;
-                    my $id = $pms_read_line->("$dir/$name/nsid");
-                    if (!defined($id) || $id !~ /^[1-9][0-9]*$/ || $id > 4294967294 || exists $devices{$id}) {
-                        $complete = 0;
-                        next;
-                    }
-                    $devices{$id} = $name;
-                }
-                closedir $dh;
-            } else {
-                $complete = 0;
-            }
-
+            my $namespaces = $pms_namespaces{$controller} // {devices => {}, complete => 0};
+            my %devices = %{$namespaces->{devices}};
+            my $complete = $namespaces->{complete};
             my @ids = sort { $a <=> $b } keys %devices;
-            # Without a confirmed list, keep existing details but do not infer total capacity.
-            $complete = 0 unless @ids;
             my $has_capacity = sub {
                 my ($lines) = @_;
                 return scalar grep { /^Namespace [0-9]+ (?:Size\/Capacity|Capacity):\s+([0-9][0-9, ]*)(?:\s+\[.*\])?\s*$/ && $1 =~ /[1-9]/ } @$lines;
@@ -417,7 +451,7 @@ for x in {0..9}; do
         cat >> "$tmpf1" << EOF
 
         my \$nvme${x}_info = \$pms_nvme_info->('nvme${x}');
-        my \$nvme${x}_io = \$pms_io_samples{'nvme${x}n1'} // '';
+        my \$nvme${x}_io = \$pms_nvme_io->('nvme${x}');
         my \$nvme${x}_pcie = '';
         for my \$link (
             ['PCIe Link', 'current_link_speed', 'current_link_width'],
@@ -1038,84 +1072,155 @@ for x in {0..9}; do
                     if (latencyNum < 1) return \`<span style="color:var(--pve-manager-status-low); font-weight:bold;">\${latency}ms</span>\`;
                     return \`<span style="color:var(--pve-manager-status-medium); font-weight:bold;">\${latency}ms</span>\`;
                 }
+                function calculateNvmeIo(get, elapsed) {
+                    // get() 僅匯總所需計數器均有效的 Namespace
+                    const rate = (index, scale = 1) => {
+                        const values = get(index);
+                        return values && elapsed ? Number(values[0]) / scale / elapsed : null;
+                    };
+                    const average = (totalIndex, countIndex, scale = 1) => {
+                        const values = get(totalIndex, countIndex);
+                        return values ? (values[1] === 0n ? 0 : Number(values[0]) / scale / Number(values[1])) : null;
+                    };
+                    const mergeRatio = (mergeIndex, countIndex) => {
+                        const values = get(mergeIndex, countIndex);
+                        if (!values) return null;
+                        const total = values[0] + values[1];
+                        return total === 0n ? 0 : Number(values[0]) * 100 / Number(total);
+                    };
+                    const inFlight = get(8);
+                    const readIops = rate(0);
+                    const writeIops = rate(4);
+                    return {
+                        readSpeed: rate(2, 2048), writeSpeed: rate(6, 2048),
+                        readLatency: average(3, 0), writeLatency: average(7, 4),
+                        readIops, writeIops,
+                        totalIops: readIops === null || writeIops === null ? null : readIops + writeIops,
+                        readSize: average(2, 0, 2), writeSize: average(6, 4, 2),
+                        readMergeRate: rate(1), writeMergeRate: rate(5),
+                        readMergeRatio: mergeRatio(1, 0), writeMergeRatio: mergeRatio(5, 4),
+                        queue: rate(10, 1000), inFlight: inFlight ? Number(inFlight[0]) : null,
+                        discard: {
+                            iops: rate(11), latency: average(14, 11), speed: rate(13, 2048),
+                            size: average(13, 11, 2), mergeRate: rate(12), mergeRatio: mergeRatio(12, 11)
+                        },
+                        flush: {iops: rate(15), latency: average(16, 15)}
+                    };
+                }
+
                 function getNvmeIo(value, field) {
-                    const sample = typeof value === 'string' && value.match(/^NVMe IO: ([0-9a-f-]{36}) ([0-9]+) (nvme${x}n1) ([0-9]+) ([0-9]+(?: [0-9]+){10}(?: [^ \r\n]+)*)$/m);
-                    if (!sample) {
-                        delete field.pmsNvmeIo;
-                        return {state: 'unknown'};
+                    const raw = typeof value === 'string' ? value : '';
+                    const window = raw.match(/^NVMe IO: sample ([0-9a-f-]{36}) ([0-9]+)$/m);
+                    const expected = raw.match(/^Namespace IDs: ([1-9][0-9]*(?: [1-9][0-9]*)*)$/m);
+                    const ids = expected ? expected[1].split(' ').map(Number) : [];
+                    const validId = id => Number.isSafeInteger(id) && id > 0 && id <= 0xFFFFFFFE;
+                    const records = new Map();
+                    let incomplete = !expected || ids.some(id => !validId(id)) || new Set(ids).size !== ids.length;
+                    for (const id of ids) {
+                        if (validId(id)) records.set(id, null);
                     }
-
-                    const identity = sample.slice(1, 4).join(':');
-                    const time = BigInt(sample[4]);
-                    const counters = sample[5].split(' ').slice(0, 17).map(n => /^[0-9]+$/.test(n) ? BigInt(n) : null);
-                    const previous = field.pmsNvmeIo;
-                    const current = {identity, time, counters, result: {state: 'pending', inFlight: Number(counters[8])}};
-
-                    if (previous && previous.identity === identity) {
-                        if (time <= previous.time) return previous.result;
-                        const elapsed = Number(time - previous.time) / 1000000;
-                        const delta = i => typeof counters[i] === 'bigint' && typeof previous.counters[i] === 'bigint' && counters[i] >= previous.counters[i]
-                            ? Number(counters[i] - previous.counters[i]) : null;
-                        const core = [0, 2, 3, 4, 6, 7, 9].map(delta);
-
-                        if (elapsed <= 10 && core.every(n => n !== null)) {
-                            const [reads, readSectors, readMs, writes, writeSectors, writeMs, busyMs] = core;
-                            const average = (total, count) => count ? total / count : 0;
-                            const rate = count => count === null ? null : count / elapsed;
-                            const mergedRatio = (merged, count) => merged === null ? null : average(merged * 100, merged + count);
-                            const readMerged = delta(1);
-                            const writeMerged = delta(5);
-                            const weightedMs = delta(10);
-                            const discard = [11, 12, 13, 14].map(delta);
-                            const flush = [15, 16].map(delta);
-
-                            current.result = {
-                                state: 'ready',
-                                elapsed,
-                                inFlight: current.result.inFlight,
-                                readSpeed: readSectors / 2048 / elapsed,
-                                writeSpeed: writeSectors / 2048 / elapsed,
-                                readLatency: average(readMs, reads),
-                                writeLatency: average(writeMs, writes),
-                                load: Math.min(100, busyMs / (elapsed * 10)),
-                                readIops: rate(reads),
-                                writeIops: rate(writes),
-                                totalIops: rate(reads + writes),
-                                readSize: average(readSectors / 2, reads),
-                                writeSize: average(writeSectors / 2, writes),
-                                readMergeRate: rate(readMerged),
-                                writeMergeRate: rate(writeMerged),
-                                readMergeRatio: mergedRatio(readMerged, reads),
-                                writeMergeRatio: mergedRatio(writeMerged, writes),
-                                queue: weightedMs === null ? null : weightedMs / (elapsed * 1000)
-                            };
-
-                            if (discard.every(n => n !== null)) {
-                                const [count, merged, sectors, ms] = discard;
-                                current.result.discard = {
-                                    iops: rate(count), latency: average(ms, count), speed: rate(sectors / 2048),
-                                    size: average(sectors / 2, count), mergeRate: rate(merged), mergeRatio: mergedRatio(merged, count)
-                                };
-                            }
-                            if (flush.every(n => n !== null)) {
-                                const [count, ms] = flush;
-                                current.result.flush = {iops: rate(count), latency: average(ms, count)};
-                            }
+                    const seen = new Set();
+                    for (const record of raw.matchAll(/^NVMe IO: ([1-9][0-9]*) ([^\r\n]+)$/gm)) {
+                        const id = Number(record[1]);
+                        if (!validId(id) || (expected && !records.has(id))) {
+                            incomplete = true;
+                            continue;
+                        }
+                        if (seen.has(id)) {
+                            records.set(id, null);
+                            incomplete = true;
+                            continue;
+                        }
+                        seen.add(id);
+                        const sample = record[2].match(/^([0-9]+) (nvme[0-9]+n[0-9]+)(?: ([^\r\n]+))?$/);
+                        if (!sample || !window) {
+                            records.set(id, null);
+                            continue;
+                        }
+                        const fields = (sample[3] || '').split(' ');
+                        const counters = Array.from({length: 17}, (_, i) => /^[0-9]+$/.test(fields[i] ?? '') ? BigInt(fields[i]) : null);
+                        records.set(id, {identity: sample[1] + ':' + sample[2], counters});
+                    }
+                    // 排除重複的區塊裝置名稱，包含異常 API 資料
+                    const devices = new Map();
+                    for (const [id, sample] of records) {
+                        if (!sample) continue;
+                        const name = sample.identity.split(':')[1];
+                        if (devices.has(name)) {
+                            records.set(devices.get(name), null);
+                            records.set(id, null);
+                            incomplete = true;
+                        } else {
+                            devices.set(name, id);
                         }
                     }
 
-                    field.pmsNvmeIo = current;
-                    return current.result;
+                    const boot = window ? window[1] : null;
+                    const time = window ? BigInt(window[2]) : null;
+                    const previous = field.pmsNvmeIo;
+                    const sameBoot = boot !== null && previous && previous.boot === boot;
+                    if (sameBoot && time <= previous.time) return previous.result;
+                    const interval = sameBoot ? Number(time - previous.time) / 1000000 : null;
+                    const elapsed = interval > 0 && interval <= 10 ? interval : null;
+                    const namespaces = [];
+                    const deltas = [];
+                    let pending = false;
+                    let comparable = false;
+                    for (const [id, sample] of Array.from(records).sort((a, b) => a[0] - b[0])) {
+                        const old = sameBoot ? previous.records.get(id) : null;
+                        const matched = elapsed !== null && sample && old && sample.identity === old.identity;
+                        const current = Array(17).fill(null);
+                        if (!sample) {
+                            incomplete = true;
+                        } else {
+                            if (sample.counters.some(n => n === null)) incomplete = true;
+                            current[8] = sample.counters[8]; // 即時數值，無需歷史採樣資料
+                            if (matched) {
+                                comparable = true;
+                                for (let i = 0; i < current.length; i++) {
+                                    if (i === 8) continue;
+                                    const before = old.counters[i];
+                                    const after = sample.counters[i];
+                                    if (before !== null && after !== null && after >= before) current[i] = after - before;
+                                    else incomplete = true;
+                                }
+                            } else {
+                                pending = true;
+                            }
+                        }
+                        deltas.push(current);
+                        const get = (...indices) => indices.every(i => current[i] !== null) ? indices.map(i => current[i]) : null;
+                        const load = elapsed !== null && current[9] !== null ? Math.min(100, Number(current[9]) / (elapsed * 10)) : null;
+                        namespaces.push({id, load, ...calculateNvmeIo(get, elapsed)});
+                    }
+                    // 避免新增或恢復採集的 Namespace 混入不同採樣窗口的資料
+                    if (pending && comparable) incomplete = true;
+                    const sum = (...indices) => {
+                        const valid = deltas.filter(counters => indices.every(i => counters[i] !== null));
+                        return valid.length ? indices.map(i => valid.reduce((total, counters) => total + counters[i], 0n)) : null;
+                    };
+                    const summary = calculateNvmeIo(sum, elapsed);
+                    const loads = namespaces.map(ns => ns.load).filter(Number.isFinite);
+                    summary.load = loads.length ? Math.max(...loads) : null;
+                    // 任一讀寫方向的 IOPS 缺失時，仍保留另一方向的有效數據
+                    summary.totalIops = summary.readIops === null && summary.writeIops === null ? null
+                        : (summary.readIops ?? 0) + (summary.writeIops ?? 0);
+                    const result = {
+                        namespaces, summary, elapsed: comparable ? elapsed : null,
+                        incomplete: incomplete || !namespaces.length,
+                        pending: pending && !comparable
+                    };
+                    if (window) field.pmsNvmeIo = {boot, time, records, result};
+                    else delete field.pmsNvmeIo;
+                    return result;
                 }
 
                 const io = getNvmeIo(value, this);
 
                 function formatIo(metric, unit, renderer, detail = false) {
-                    if (io.state === 'ready' && Number.isFinite(metric)) {
-                        return renderer(metric.toFixed(2));
-                    }
+                    if (Number.isFinite(metric)) return renderer(metric.toFixed(2));
                     return colorizeSsdHealth(
-                        detail ? '--' : (io.state === 'pending' ? '0.00' : '--') + unit,
+                        detail ? '--' : (io.pending && !io.incomplete ? '0.00' : '--') + unit,
                         'unknown'
                     );
                 }
@@ -1131,54 +1236,72 @@ for x in {0..9}; do
                 }
 
                 function renderNvmeIo() {
-                    const readSpeed = formatIo(io.readSpeed, 'MiB/s', colorizeIoSpeed, true);
-                    const writeSpeed = formatIo(io.writeSpeed, 'MiB/s', colorizeIoSpeed, true);
-                    const readLatency = formatIo(io.readLatency, 'ms', colorizeIoLatency, true);
-                    const writeLatency = formatIo(io.writeLatency, 'ms', colorizeIoLatency, true);
-                    const tip = ['<b>NVMe${x} I/O 详情</b>'];
-
-                    if (io.state === 'pending') {
-                        tip.push(colorizeSsdHealth('等待采样，尚未获取有效数据', 'unknown'));
-                    } else if (io.state === 'unknown') {
-                        tip.push(colorizeSsdHealth('无法获取 I/O 数据', 'unknown'));
-                    }
-
-                    tip.push(
-                        '采样间隔: ' + formatIoDetail(io.elapsed, 's', 3),
-                        'I/O 活跃时间占比: ' + formatIo(io.load, '%', colorizeSsdLoad, true),
-                        '读写总 IOPS: ' + formatIoRate(io.totalIops),
-                        '平均队列长度: ' + formatIoDetail(io.queue),
-                        '当前未完成 I/O: ' + formatIoDetail(io.inFlight, '', 0)
-                    );
-
-                    const rows = [
-                        ['速度', readSpeed, writeSpeed],
-                        ['平均延迟', readLatency, writeLatency],
-                        ['IOPS', formatIoRate(io.readIops), formatIoRate(io.writeIops)],
-                        ['平均请求大小', formatIoDetail(io.readSize, 'KiB'), formatIoDetail(io.writeSize, 'KiB')],
-                        ['合并请求速率', formatIoRate(io.readMergeRate, '次/s'), formatIoRate(io.writeMergeRate, '次/s')],
-                        ['合并请求比例', formatIoDetail(io.readMergeRatio, '%'), formatIoDetail(io.writeMergeRatio, '%')]
+                    const summary = io.summary;
+                    const speeds = (stats, detail = false) => [
+                        formatIo(stats.readSpeed, 'MiB/s', colorizeIoSpeed, detail),
+                        formatIo(stats.writeSpeed, 'MiB/s', colorizeIoSpeed, detail)
                     ];
-                    const cellStyle = ' style="text-align:right; white-space:nowrap; padding-left:12px;"';
-                    const table = '<table style="width:100%; border-collapse:collapse; font:inherit;"><tbody>' +
-                        '<tr><td><b>读写统计</b></td><td' + cellStyle + '><b>读取</b></td><td' + cellStyle + '><b>写入</b></td></tr>' +
-                        rows.map(row => '<tr><td style="white-space:nowrap;">' + row[0] + '</td><td' + cellStyle + '>' + row[1] +
-                            '</td><td' + cellStyle + '>' + row[2] + '</td></tr>').join('') + '</tbody></table>';
+                    const latencies = (stats, detail = false) => [
+                        formatIo(stats.readLatency, 'ms', colorizeIoLatency, detail),
+                        formatIo(stats.writeLatency, 'ms', colorizeIoLatency, detail)
+                    ];
+                    // 概要頁面與 Tooltip 復用相同的匯總數值格式化結果
+                    const [readSpeed, writeSpeed] = speeds(summary);
+                    const [readLatency, writeLatency] = latencies(summary);
+                    const tip = [
+                        '<b>NVMe${x} I/O 详情</b>',
+                        '采样间隔: ' + formatIoDetail(io.elapsed, 's', 3),
+                        '硬盘读写总 IOPS: ' + formatIoRate(summary.totalIops),
+                        '平均队列长度: ' + formatIoDetail(summary.queue) + ' | 当前未完成 I/O: ' + formatIoDetail(summary.inFlight, '', 0),
+                        '硬盘总读取: ' + readSpeed + ' (' + readLatency + ')',
+                        '硬盘总写入: ' + writeSpeed + ' (' + writeLatency + ')'
+                    ];
+                    if (io.pending) tip.push(colorizeSsdHealth('等待采样，尚未获取有效数据', 'unknown'));
+                    if (io.incomplete) tip.push('<i class="fa fa-exclamation-circle warning"></i> ' +
+                        colorizeSsdHealth('部分命名空间 I/O 数据缺失，仅统计有效数据。', 'warning'));
+
                     const divider = '<div style="border-top:1px solid currentColor; opacity:0.25; margin:5px 0;"></div>';
-                    const discard = io.discard || {};
-                    const flush = io.flush || {};
-                    const mergeRatio = formatIoDetail(discard.mergeRatio, '%');
-                    const details = tip.join('<br>') + divider + table + divider +
-                        '<b>数据块释放 (Discard)</b><br>' +
+                    const cellStyle = ' style="text-align:right; white-space:nowrap; padding-left:12px;"';
+                    const merge = (rate, ratio) => formatIoRate(rate, '次/s') + ' (' + formatIoDetail(ratio, '%') + ')';
+                    const groups = [tip.join('<br>')];
+                    for (const ns of io.namespaces) {
+                        const [readSpeed, writeSpeed] = speeds(ns, true);
+                        const [readLatency, writeLatency] = latencies(ns, true);
+                        const pct = ns.load;
+                        const rounded = pct === null ? null : Number(pct.toFixed(2));
+                        const state = rounded === null ? 'unknown' : rounded >= 80 ? 'critical' : rounded >= 50 ? 'warning' : 'good';
+                        const barStyle = pct === null
+                            ? 'width:100%; opacity:0.5; background:repeating-linear-gradient(135deg, transparent 0px, transparent 4px, ' + getSsdHealthColor(state) + ' 4px, ' + getSsdHealthColor(state) + ' 6px);'
+                            : 'width:' + pct + '%; background:' + getSsdHealthColor(state) + ';';
+                        const rows = [
+                            ['速度', readSpeed, writeSpeed],
+                            ['平均延迟', readLatency, writeLatency],
+                            ['IOPS', formatIoRate(ns.readIops), formatIoRate(ns.writeIops)],
+                            ['平均请求大小', formatIoDetail(ns.readSize, 'KiB'), formatIoDetail(ns.writeSize, 'KiB')],
+                            ['合并请求', merge(ns.readMergeRate, ns.readMergeRatio), merge(ns.writeMergeRate, ns.writeMergeRatio)]
+                        ];
+                        const table = '<table style="width:100%; table-layout:fixed; border-collapse:collapse; font:inherit;">' +
+                            '<colgroup><col style="width:24%;"><col style="width:38%;"><col style="width:38%;"></colgroup><tbody>' +
+                            '<tr><td><b>读写统计</b></td><td' + cellStyle + '><b>读取</b></td><td' + cellStyle + '><b>写入</b></td></tr>' +
+                            rows.map(row => '<tr><td style="white-space:nowrap;">' + row[0] + '</td><td' + cellStyle + '>' + row[1] +
+                                '</td><td' + cellStyle + '>' + row[2] + '</td></tr>').join('') + '</tbody></table>';
+                        groups.push('<div style="display:flex; justify-content:space-between; gap:8px;"><b>命名空间(Namespace) ' + ns.id +
+                            '</b><span>活跃度: ' + (pct === null ? colorizeSsdHealth('无法获取', 'unknown') : colorizeSsdLoad(pct.toFixed(2))) + '</span></div>' +
+                            '<div style="height:9px; margin:3px 0; background:rgba(128,128,128,0.2); border-radius:3px; overflow:hidden;"><div style="height:100%; ' + barStyle + '"></div></div>' +
+                            '<div style="font-size:85%;">总 IOPS: ' + formatIoRate(ns.totalIops) + ' | 平均队列: ' + formatIoDetail(ns.queue) + ' | 未完成: ' + formatIoDetail(ns.inFlight, '', 0) + '</div>' + table);
+                    }
+                    const discard = summary.discard;
+                    const flush = summary.flush;
+                    groups.push('<b>数据块释放 (Discard)</b><br>' +
                         'IOPS: ' + formatIoRate(discard.iops) + ' | 平均延迟: ' + formatIoDetail(discard.latency, 'ms') + '<br>' +
                         '处理速率: ' + formatIoDetail(discard.speed, 'MiB/s') + ' | 平均请求大小: ' + formatIoDetail(discard.size, 'KiB') + '<br>' +
-                        '合并请求: ' + formatIoRate(discard.mergeRate, '次/s') + ' (' + mergeRatio + ')' + divider +
-                        '<b>写入缓存刷写 (Flush)</b><br>' +
-                        'IOPS: ' + formatIoRate(flush.iops) + ' | 平均延迟: ' + formatIoDetail(flush.latency, 'ms');
+                        '合并请求: ' + merge(discard.mergeRate, discard.mergeRatio));
+                    groups.push('<b>写入缓存刷写 (Flush)</b><br>' +
+                        'IOPS: ' + formatIoRate(flush.iops) + ' | 平均延迟: ' + formatIoDetail(flush.latency, 'ms'));
 
-                    return 'I/O: <span style="cursor:help; white-space:nowrap;" data-qtip="' + Ext.String.htmlEncode(details) + '">' +
-                        '读取 ' + formatIo(io.readSpeed, 'MiB/s', colorizeIoSpeed) + ' (' + formatIo(io.readLatency, 'ms', colorizeIoLatency) + ')' +
-                        ' | 写入 ' + formatIo(io.writeSpeed, 'MiB/s', colorizeIoSpeed) + ' (' + formatIo(io.writeLatency, 'ms', colorizeIoLatency) + ')' +
+                    return 'I/O: <span style="cursor:help; white-space:nowrap;" data-qwidth="300" data-qtip="' + Ext.String.htmlEncode(groups.join(divider)) + '">' +
+                        '读取 ' + readSpeed + ' (' + readLatency + ')' +
+                        ' | 写入 ' + writeSpeed + ' (' + writeLatency + ')' +
                         ' <i class="fa fa-info-circle info-blue"></i></span>';
                 }
                 if (typeof value === 'string' && value.length > 0) {
@@ -1343,7 +1466,7 @@ for x in {0..9}; do
                             }
                         }
 
-                        output += ' | 活跃: ' + formatIo(io.load, '%', colorizeSsdLoad);
+                        output += ' | 活跃: ' + formatIo(io.summary.load, '%', colorizeSsdLoad);
                         output += '<br>';
 
                         output += renderNvmeIo();
