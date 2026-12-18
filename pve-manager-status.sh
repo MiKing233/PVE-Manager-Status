@@ -514,22 +514,13 @@ cat > "$tmpf2" << 'EOF'
             title: gettext('CPU能耗'),
             textField: 'cpupower',
             renderer:function(value){
-                function colorizeCpuMode(mode) {
-                    if (mode === 'powersave') return `<span style="color:var(--pve-manager-status-low); font-weight:bold;">${mode}</span>`;
-                    if (mode === 'performance') return `<span style="color:var(--pve-manager-status-high); font-weight:bold;">${mode}</span>`;
-                    return `<span style="color:var(--pve-manager-status-medium); font-weight:bold;">${mode}</span>`;
-                }
+                const {colorizeCpuMode, metrics} = PVEManagerStatus;
                 const lines = typeof value === 'string' ? value.split('\n') : [];
                 const mode = (lines[0] || '').trim().split(/\s+/)[0];
                 const power = (lines[1] || '').trim().split(/\s+/)[0];
-                const valid = /^\d+(?:\.\d+)?$/.test(power) && Number.isFinite(Number(power));
-                const powerNum = valid ? Number(power) : null;
-                const color = !valid ? 'unknown' : powerNum < 20 ? 'low' : powerNum < 50 ? 'medium' : 'high';
-                const modeText = mode ? colorizeCpuMode(Ext.String.htmlEncode(mode)) :
-                    '<span style="color:var(--pve-manager-status-unknown); font-weight:bold;">--</span>';
-                return `CPU电源模式: ${modeText} | CPU功耗: ${PVEManagerStatus.renderNumericValue(this, 'cpu-power', {
-                    value: powerNum, text: valid ? power : '--', unit: ' W', color
-                })}`;
+                const valid = /^\d+(?:\.\d+)?$/.test(power);
+                const watts = metrics.cpuPower.animate(this, 'cpu-power', valid ? power : '--');
+                return `CPU电源模式: ${colorizeCpuMode(mode)} | CPU功耗: ${watts}`;
             }
         },
         {
@@ -543,11 +534,8 @@ cat > "$tmpf2" << 'EOF'
                 const f0 = raw.match(/cpu MHz.*?([\d]+)/)?.[1] ?? '--';
                 const f1 = raw.match(/CPU min MHz.*?([\d]+)/)?.[1] ?? '--';
                 const f2 = raw.match(/CPU max MHz.*?([\d]+)/)?.[1] ?? '--';
-                const freqNum = f0 === '--' ? null : Number(f0);
-                const color = !Number.isFinite(freqNum) ? 'unknown' : freqNum < 1500 ? 'low' : freqNum < 3000 ? 'medium' : 'high';
-                return `CPU实时: ${PVEManagerStatus.renderNumericValue(this, 'cpu-frequency', {
-                    value: freqNum, text: f0, unit: ' MHz', color
-                })} | 最小: ${f1} MHz | 最大: ${f2} MHz `;
+                const realtime = PVEManagerStatus.metrics.cpuFreq.animate(this, 'cpu-frequency', f0);
+                return `CPU实时: ${realtime} | 最小: ${f1} MHz | 最大: ${f2} MHz `;
             }
         },
         {
@@ -557,22 +545,7 @@ cat > "$tmpf2" << 'EOF'
             title: gettext('传感器'),
             textField: 'sensors',
             renderer: function(value) {
-                function colorizeTemp(temp, mediumThreshold, highThreshold) {
-                    const tempNum = parseFloat(temp);
-                    if (tempNum < mediumThreshold) return `<span style="color:var(--pve-manager-status-low); font-weight:bold;">${temp}°C</span>`;
-                    if (tempNum < highThreshold) return `<span style="color:var(--pve-manager-status-medium); font-weight:bold;">${temp}°C</span>`;
-                    return `<span style="color:var(--pve-manager-status-high); font-weight:bold;">${temp}°C</span>`;
-                }
-                const colorizeCpuTemp = temp => colorizeTemp(temp, 60, 80);
-                const colorizeGpuTemp = temp => colorizeTemp(temp, 60, 80);
-                const colorizeAcpiTemp = temp => colorizeTemp(temp, 60, 80);
-                const colorizePchTemp = temp => colorizeTemp(temp, 70, 85);
-                function colorizeFanRpm(rpm) {
-                    const rpmNum = parseFloat(rpm);
-                    if (rpmNum < 1500) return `<span style="color:var(--pve-manager-status-low); font-weight:bold;">${rpm}转/分钟</span>`;
-                    if (rpmNum < 3000) return `<span style="color:var(--pve-manager-status-medium); font-weight:bold;">${rpm}转/分钟</span>`;
-                    return `<span style="color:var(--pve-manager-status-high); font-weight:bold;">${rpm}转/分钟</span>`;
-                }
+                const {cpuTemp, gpuTemp, acpiTemp, pchTemp, fanRpm} = PVEManagerStatus.metrics;
                 if (typeof value !== 'string' || !value) return '';
                 value = value.replace(/Â/g, '').replace(/\r\n/g, '\n');
                 const blocks = value.split(/(?:^|\n)(?:[ \t]*\n)+/);
@@ -658,31 +631,31 @@ cat > "$tmpf2" << 'EOF'
                 const mainItems = [];
                 for (const cpu of cpuData) {
                     for (const packageTemp of cpu.packages) {
-                        mainItems.push(`CPU ${cpu.id}: ${colorizeCpuTemp(packageTemp)}`);
+                        mainItems.push(`CPU ${cpu.id}: ${cpuTemp.render(packageTemp)}`);
                     }
                 }
                 if (gpuTemps.length > 0) {
-                    mainItems.push(`核显: ${gpuTemps.map(colorizeGpuTemp).join(', ')}`);
+                    mainItems.push(`核显: ${gpuTemps.map(gpuTemp.render).join(', ')}`);
                 }
                 if (acpiTemps.length > 0) {
-                    mainItems.push(`主板: ${acpiTemps.map(colorizeAcpiTemp).join(', ')}`);
+                    mainItems.push(`主板: ${acpiTemps.map(acpiTemp.render).join(', ')}`);
                 }
                 if (pchTemps.length > 0) {
-                    mainItems.push(`PCH: ${pchTemps.map(colorizePchTemp).join(', ')}`);
+                    mainItems.push(`PCH: ${pchTemps.map(pchTemp.render).join(', ')}`);
                 }
                 const fanItems = [];
                 if (fans.cpu.length > 0) {
-                    fanItems.push(`CPU-${fans.cpu.map(colorizeFanRpm).join(', ')}`);
+                    fanItems.push(`CPU-${fans.cpu.map(fanRpm.render).join(', ')}`);
                 }
                 if (fans.motherboard.length > 0) {
-                    fanItems.push(`主板-${fans.motherboard.map(colorizeFanRpm).join(', ')}`);
+                    fanItems.push(`主板-${fans.motherboard.map(fanRpm.render).join(', ')}`);
                 }
                 if (fans.pump.length > 0) {
-                    fanItems.push(`水冷-${fans.pump.map(colorizeFanRpm).join(', ')}`);
+                    fanItems.push(`水冷-${fans.pump.map(fanRpm.render).join(', ')}`);
                 }
                 if (fans.system.length > 0) {
                     const prefix = fans.cpu.length > 0 || fans.pump.length > 0 ? '系统-' : '';
-                    fanItems.push(prefix + fans.system.map(colorizeFanRpm).join(', '));
+                    fanItems.push(prefix + fans.system.map(fanRpm.render).join(', '));
                 }
                 if (fanItems.length > 0) {
                     mainItems.push(`风扇: ${fanItems.join(', ')}`);
@@ -700,7 +673,7 @@ cat > "$tmpf2" << 'EOF'
                     for (let i = 0; i < cpu.cores.length; i += 4) {
                         const prefix = multiCpu && i === 0 ? `CPU ${cpu.id} / ` : '';
                         lines.push(prefix + cpu.cores.slice(i, i + 4).map(core =>
-                            `核心 ${core.id}: ${colorizeCpuTemp(core.temp)}`
+                            `核心 ${core.id}: ${cpuTemp.render(core.temp)}`
                         ).join(' | '));
                     }
                 }
@@ -715,18 +688,13 @@ cat > "$tmpf2" << 'EOF'
             title: gettext('核心频率'),
             textField: 'cpufreq',
             renderer: function(value) {
-                function colorizeCpuFreq(freq) {
-                    const freqNum = parseFloat(freq);
-                    if (freqNum < 1500) return `<span style="color:var(--pve-manager-status-low); font-weight:bold;">${freq} MHz</span>`;
-                    if (freqNum < 3000) return `<span style="color:var(--pve-manager-status-medium); font-weight:bold;">${freq} MHz</span>`;
-                    return `<span style="color:var(--pve-manager-status-high); font-weight:bold;">${freq} MHz</span>`;
-                }
+                const {cpuFreq} = PVEManagerStatus.metrics;
                 const freqMatches = value.matchAll(/^cpu MHz\s*:\s*([\d\.]+)/gm);
                 const frequencies = [];
 
                 for (const match of freqMatches) {
                     const coreNum = frequencies.length + 1;
-                    frequencies.push(`线程 ${coreNum}: ${colorizeCpuFreq(parseInt(match[1]))}`);
+                    frequencies.push(`线程 ${coreNum}: ${cpuFreq.render(parseInt(match[1]))}`);
                 }
 
                 if (frequencies.length === 0) {
@@ -754,26 +722,7 @@ for x in {0..9}; do
             title: gettext('NVMe${x}硬盘'),
             textField: 'nvme${x}_status',
             renderer:function(value){
-                function getSsdLifeColor(life) {
-                    const lifeNum = parseFloat(life);
-                    if (lifeNum < 50) return 'var(--pve-manager-status-high)';
-                    if (lifeNum < 80) return 'var(--pve-manager-status-medium)';
-                    return 'var(--pve-manager-status-low)';
-                }
-                function getSsdHealthColor(state) {
-                    const colors = {
-                        good: 'var(--pve-manager-status-low)',
-                        warning: 'var(--pve-manager-status-medium)',
-                        critical: 'var(--pve-manager-status-high)',
-                        unknown: 'var(--pve-manager-status-unknown)'
-                    };
-                    return colors[state];
-                }
-
-                function colorizeSsdHealth(text, state) {
-                    return '<span style="color:' + getSsdHealthColor(state) + '; font-weight:bold;">' +
-                        Ext.String.htmlEncode(String(text)) + '</span>';
-                }
+                const {metrics, colorizeStatus: colorizeSsdHealth, renderPercentBar} = PVEManagerStatus;
 
                 function parseNvmeCapacity(value) {
                     const match = value.trim().match(/^([0-9]+|[0-9]{1,3}(?:[ ,][0-9]{3})+)(?:\s+\[([0-9]+(?:\.[0-9]+)?)\s+([kMGTPEZY]?B)\])?$/i);
@@ -876,16 +825,13 @@ for x in {0..9}; do
                         const used = ns.used;
                         const valid = cap && cap.bytes > 0n && used && used.bytes <= cap.bytes;
                         const pct = valid ? Number((used.bytes * 10000n + cap.bytes / 2n) / cap.bytes) / 100 : null;
-                        const state = pct === null ? 'unknown' : pct >= 90 ? 'critical' : pct >= 80 ? 'warning' : 'good';
+                        const usage = renderPercentBar(pct, metrics.nsUsage);
                         const amount = cap ? (valid && used.unit.toUpperCase() !== cap.unit.toUpperCase()
                             ? used.amount + ' ' + used.unit + ' / ' + cap.amount + ' ' + cap.unit
                             : (valid ? used.amount : '--') + ' / ' + cap.amount + ' ' + cap.unit) : '-- / --';
-                        const barStyle = pct === null
-                            ? 'width:100%; opacity:0.5; background:repeating-linear-gradient(135deg, transparent 0px, transparent 4px, ' + getSsdHealthColor(state) + ' 4px, ' + getSsdHealthColor(state) + ' 6px);'
-                            : 'width:' + pct + '%; background:' + getSsdHealthColor(state) + ';';
                         const rows = [
-                            '命名空间' + ns.id + ' 使用量: ' + encode(amount) + ' [' + (pct === null ? unknown : colorizeSsdHealth(pct.toFixed(2) + '%', state)) + ']',
-                            '<div style="height:9px; margin:3px 0; background:rgba(128,128,128,0.2); border-radius:3px; overflow:hidden;"><div style="height:100%; ' + barStyle + '"></div></div>'
+                            '命名空间' + ns.id + ' 使用量: ' + encode(amount) + ' [' + usage.label + ']',
+                            usage.bar
                         ];
                         if (ns.eui) rows.push('IEEE EUI-64: ' + encode(ns.eui));
                         rows.push('逻辑块大小: ' + format(ns.lba ? ns.lba + 'B' : ''));
@@ -1046,34 +992,7 @@ for x in {0..9}; do
                         ' <i class="fa ' + icon + '"></i> | ' +
                         details.join(' | ') + ' <i class="fa fa-info-circle info-blue"></i></span></span>';
                 }
-                function colorizeSsdLife(life) {
-                    const color = getSsdLifeColor(life);
-                    return \`<span style="color:\${color}; font-weight:bold;">\${life}%</span>\`;
-                }
-                function colorizeSsdTemp(temp) {
-                    const tempNum = parseFloat(temp);
-                    if (tempNum < 50) return \`<span style="color:var(--pve-manager-status-low); font-weight:bold;">\${temp}°C</span>\`;
-                    if (tempNum < 70) return \`<span style="color:var(--pve-manager-status-medium); font-weight:bold;">\${temp}°C</span>\`;
-                    return \`<span style="color:var(--pve-manager-status-high); font-weight:bold;">\${temp}°C</span>\`;
-                }
-                function colorizeSsdLoad(load) {
-                    const loadNum = parseFloat(load);
-                    if (loadNum < 50) return \`<span style="color:var(--pve-manager-status-low); font-weight:bold;">\${load}%</span>\`;
-                    if (loadNum < 80) return \`<span style="color:var(--pve-manager-status-medium); font-weight:bold;">\${load}%</span>\`;
-                    return \`<span style="color:var(--pve-manager-status-high); font-weight:bold;">\${load}%</span>\`;
-                }
-                function colorizeIoSpeed(speed) {
-                    const speedNum = parseFloat(speed);
-                    if (speedNum > 1000) return \`<span style="color:var(--pve-manager-status-high); font-weight:bold;">\${speed}MiB/s</span>\`;
-                    if (speedNum < 100) return \`<span style="color:var(--pve-manager-status-low); font-weight:bold;">\${speed}MiB/s</span>\`;
-                    return \`<span style="color:var(--pve-manager-status-medium); font-weight:bold;">\${speed}MiB/s</span>\`;
-                }
-                function colorizeIoLatency(latency) {
-                    const latencyNum = parseFloat(latency);
-                    if (latencyNum > 5) return \`<span style="color:var(--pve-manager-status-high); font-weight:bold;">\${latency}ms</span>\`;
-                    if (latencyNum < 1) return \`<span style="color:var(--pve-manager-status-low); font-weight:bold;">\${latency}ms</span>\`;
-                    return \`<span style="color:var(--pve-manager-status-medium); font-weight:bold;">\${latency}ms</span>\`;
-                }
+
                 function calculateNvmeIo(get, elapsed) {
                     // get() 僅匯總所需計數器均有效的 Namespace
                     const rate = (index, scale = 1) => {
@@ -1219,12 +1138,11 @@ for x in {0..9}; do
 
                 const io = getNvmeIo(value, this);
 
-                function formatIo(metric, unit, renderer, detail = false) {
-                    if (Number.isFinite(metric)) return renderer(metric.toFixed(2));
-                    return colorizeSsdHealth(
-                        detail ? '--' : (io.pending && !io.incomplete ? '0.00' : '--') + unit,
-                        'unknown'
-                    );
+                // 等待採樣差值時以灰色 0.00 佔位, 與實測零值及資料缺失分開處理
+                function formatIo(value, metric, detail = false) {
+                    if (Number.isFinite(value)) return metric.render(value.toFixed(2));
+                    const placeholder = io.pending && !io.incomplete ? '0.00' : '--';
+                    return colorizeSsdHealth(detail ? '--' : placeholder + metric.unit, 'unknown');
                 }
 
                 function formatIoDetail(metric, unit = '', digits = 2) {
@@ -1240,12 +1158,12 @@ for x in {0..9}; do
                 function renderNvmeIo() {
                     const summary = io.summary;
                     const speeds = (stats, detail = false) => [
-                        formatIo(stats.readSpeed, 'MiB/s', colorizeIoSpeed, detail),
-                        formatIo(stats.writeSpeed, 'MiB/s', colorizeIoSpeed, detail)
+                        formatIo(stats.readSpeed, metrics.ioSpeed, detail),
+                        formatIo(stats.writeSpeed, metrics.ioSpeed, detail)
                     ];
                     const latencies = (stats, detail = false) => [
-                        formatIo(stats.readLatency, 'ms', colorizeIoLatency, detail),
-                        formatIo(stats.writeLatency, 'ms', colorizeIoLatency, detail)
+                        formatIo(stats.readLatency, metrics.ioLatency, detail),
+                        formatIo(stats.writeLatency, metrics.ioLatency, detail)
                     ];
                     // 概要頁面與 Tooltip 復用相同的匯總數值格式化結果
                     const [readSpeed, writeSpeed] = speeds(summary);
@@ -1269,12 +1187,7 @@ for x in {0..9}; do
                     for (const ns of io.namespaces) {
                         const [readSpeed, writeSpeed] = speeds(ns, true);
                         const [readLatency, writeLatency] = latencies(ns, true);
-                        const pct = ns.load;
-                        const rounded = pct === null ? null : Number(pct.toFixed(2));
-                        const state = rounded === null ? 'unknown' : rounded >= 80 ? 'critical' : rounded >= 50 ? 'warning' : 'good';
-                        const barStyle = pct === null
-                            ? 'width:100%; opacity:0.5; background:repeating-linear-gradient(135deg, transparent 0px, transparent 4px, ' + getSsdHealthColor(state) + ' 4px, ' + getSsdHealthColor(state) + ' 6px);'
-                            : 'width:' + pct + '%; background:' + getSsdHealthColor(state) + ';';
+                        const load = renderPercentBar(ns.load, metrics.ssdLoad);
                         const rows = [
                             ['速度', readSpeed, writeSpeed],
                             ['平均延迟', readLatency, writeLatency],
@@ -1288,8 +1201,7 @@ for x in {0..9}; do
                             rows.map(row => '<tr><td style="white-space:nowrap;">' + row[0] + '</td><td' + cellStyle + '>' + row[1] +
                                 '</td><td' + cellStyle + '>' + row[2] + '</td></tr>').join('') + '</tbody></table>';
                         groups.push('<div style="display:flex; justify-content:space-between; gap:8px;"><b>命名空间(Namespace) ' + ns.id +
-                            '</b><span>活跃度: ' + (pct === null ? colorizeSsdHealth('无法获取', 'unknown') : colorizeSsdLoad(pct.toFixed(2))) + '</span></div>' +
-                            '<div style="height:9px; margin:3px 0; background:rgba(128,128,128,0.2); border-radius:3px; overflow:hidden;"><div style="height:100%; ' + barStyle + '"></div></div>' +
+                            '</b><span>活跃度: ' + load.label + '</span></div>' + load.bar +
                             '<div style="font-size:85%;">总 IOPS: ' + formatIoRate(ns.totalIops) + ' | 平均队列: ' + formatIoDetail(ns.queue) + ' | 未完成: ' + formatIoDetail(ns.inFlight, '', 0) + '</div>' + table);
                     }
                     const discard = summary.discard;
@@ -1446,13 +1358,13 @@ for x in {0..9}; do
                             return pattern.test(value) ? renderer(value.replace(/[ ,\t]/g, ''))
                                 : colorizeSsdHealth('--' + unit, 'unknown');
                         };
-                        const life = formatSmartValue(nvme.Useds, /^[0-9]{1,3}$/, '%', used => colorizeSsdLife(100 - Number(used)));
+                        const life = formatSmartValue(nvme.Useds, /^[0-9]{1,3}$/, metrics.ssdLife.unit, used => metrics.ssdLife.render(100 - Number(used)));
                         const readTotal = formatSmartValue(nvme.Reads, volumePattern);
                         const writeTotal = formatSmartValue(nvme.Writtens, volumePattern);
-                        const temperature = formatSmartValue(nvme.Temperatures, /^[0-9]+$/, '°C', colorizeSsdTemp);
+                        const temperature = formatSmartValue(nvme.Temperatures, /^[0-9]+$/, metrics.ssdTemp.unit, metrics.ssdTemp.render);
                         output += '寿命: ' + life + ' (已读 ' + readTotal + ', 已写 ' + writeTotal + ') | 温度: ' + temperature;
 
-                        output += ' | 活跃: ' + formatIo(io.summary.load, '%', colorizeSsdLoad);
+                        output += ' | 活跃: ' + formatIo(io.summary.load, metrics.ssdLoad);
                         output += '<br>';
 
                         output += renderNvmeIo();
@@ -1482,12 +1394,7 @@ cat >> "$tmpf2" << 'EOF'
             title: gettext('SATA硬盘'),
             textField: 'sata_status',
             renderer: function(value) {
-                function colorizeHddTemp(temp) {
-                    const tempNum = parseFloat(temp);
-                    if (tempNum < 40) return `<span style="color:var(--pve-manager-status-low); font-weight:bold;">${temp}°C</span>`;
-                    if (tempNum < 50) return `<span style="color:var(--pve-manager-status-medium); font-weight:bold;">${temp}°C</span>`;
-                    return `<span style="color:var(--pve-manager-status-high); font-weight:bold;">${temp}°C</span>`;
-                }
+                const {hddTemp} = PVEManagerStatus.metrics;
                 if (value.length > 0) {
                 try {
                 const jsonData = JSON.parse(value);
@@ -1498,7 +1405,7 @@ cat >> "$tmpf2" << 'EOF'
                 if (jsonData.model_name) {
                 output = `<strong>${jsonData.model_name}</strong><br>`;
                         if (jsonData.temperature?.current !== undefined) {
-                        output += `温度: <strong>${colorizeHddTemp(jsonData.temperature.current)}</strong>`;
+                        output += `温度: <strong>${hddTemp.render(jsonData.temperature.current)}</strong>`;
                         }
                         if (jsonData.power_on_time?.hours !== undefined) {
                         if (output.length > 0) output += ' | ';
@@ -1532,13 +1439,13 @@ cat >> "$tmpf2" << 'EOF'
                         if (value.indexOf("Min/Max") !== -1) {
                         let devicetemps = device[6]?.matchAll(/19[0,4][\s\S]*?\-\s*(\d+)(\s\(Min\/Max\s(\d+)\/(\d+)\)$|\s{0}$)/gm);
                         for (const devicetemp of devicetemps || []) {
-                            deviceOutput = `<strong>${devicemodel}</strong><br>容量: ${capacity} | 已通电: ${powerOnHours}小时 | 温度: <strong>${colorizeHddTemp(devicetemp[1])}</strong>`;
+                            deviceOutput = `<strong>${devicemodel}</strong><br>容量: ${capacity} | 已通电: ${powerOnHours}小时 | 温度: <strong>${hddTemp.render(devicetemp[1])}</strong>`;
                             outputs.push(deviceOutput);
                         }
                         } else if (value.indexOf("Temperature") !== -1 || value.match(/Airflow_Temperature/)) {
                         let devicetemps = device[6]?.matchAll(/19[0,4][\s\S]*?\-\s*(\d+)/gm);
                         for (const devicetemp of devicetemps || []) {
-                        deviceOutput = `<strong>${devicemodel}</strong><br>容量: ${capacity} | 已通电: ${powerOnHours}小时 | 温度: <strong>${colorizeHddTemp(devicetemp[1])}</strong>`;
+                        deviceOutput = `<strong>${devicemodel}</strong><br>容量: ${capacity} | 已通电: ${powerOnHours}小时 | 温度: <strong>${hddTemp.render(devicetemp[1])}</strong>`;
                         outputs.push(deviceOutput);
                         }
                         } else {
@@ -1648,8 +1555,9 @@ cat > "$tmpf3" << 'EOF'
                 }
 
                 if (!/^v\d+\.\d+\.\d+$/.test(version)) return '版本信息不可用';
+                const {colorizeStatus, statusStyle} = PVEManagerStatus;
                 if (state.error) {
-                    return '<i class="fa fa-fw fa-lg fa-times-circle critical"></i><span style="color:var(--pve-manager-status-high); font-weight:bold;">检查更新失败</span>' + versionText;
+                    return '<i class="fa fa-fw fa-lg fa-times-circle critical"></i>' + colorizeStatus('检查更新失败', 'critical') + versionText;
                 }
                 if (!state.latest) return '<i class="fa fa-fw fa-lg fa-refresh fa-spin"></i>检查更新中...' + versionText;
 
@@ -1658,13 +1566,13 @@ cat > "$tmpf3" << 'EOF'
                 for (let i = 0; i < 3; i++) {
                     if (current[i] < latest[i]) {
                         const url = 'https://github.com/MiKing233/PVE-Manager-Status/releases/tag/' + state.latest;
-                        return '<i class="fa fa-fw fa-lg fa-exclamation-circle warning"></i><a href="' + url + '" target="_blank" rel="noopener noreferrer" style="color:var(--pve-manager-status-medium); font-weight:bold;">新版更新可用</a>' + versionText;
+                        return '<i class="fa fa-fw fa-lg fa-exclamation-circle warning"></i><a href="' + url + '" target="_blank" rel="noopener noreferrer" style="' + statusStyle('warning') + '">新版更新可用</a>' + versionText;
                     }
                     if (current[i] > latest[i]) {
-                        return '<i class="fa fa-fw fa-lg fa-question-circle faded"></i><span style="color:var(--pve-manager-status-unknown); font-weight:bold;">开发预览版本</span>' + versionText;
+                        return '<i class="fa fa-fw fa-lg fa-question-circle faded"></i>' + colorizeStatus('开发预览版本', 'unknown') + versionText;
                     }
                 }
-                return '<i class="fa fa-fw fa-lg fa-check-circle good"></i><span style="color:var(--pve-manager-status-low); font-weight:bold;">已是最新版本</span>' + versionText;
+                return '<i class="fa fa-fw fa-lg fa-check-circle good"></i>' + colorizeStatus('已是最新版本', 'good') + versionText;
             },
         });
 EOF
@@ -1811,13 +1719,80 @@ cat >> "$pvemanagerlib" << 'EOF'
     `;
     document.head.appendChild(style);
 
+    // 靜態文字及動畫共用主題色, 僅在輸出 HTML 時編碼原始文字
+    const colors = new Set(['low', 'medium', 'high', 'unknown']);
+    const colorVar = color => `var(--pve-manager-status-${colors.has(color) ? color : 'unknown'})`;
+    const encode = text => Ext.String.htmlEncode(String(text));
+    const colorStyle = color => `color:${colorVar(color)}; font-weight:bold;`;
+    const colorize = (text, color) => `<span style="${colorStyle(color)}">${encode(text)}</span>`;
+
+    // SMART 及版本檢查共用狀態配色, 電源模式依 Governor 名稱判斷
+    const statusColors = {good: 'low', warning: 'medium', critical: 'high', unknown: 'unknown'};
+    const statusStyle = state => colorStyle(statusColors[state]);
+    const colorizeStatus = (text, state) => colorize(text, statusColors[state]);
+
+    function colorizeCpuMode(mode) {
+        if (!mode) return colorize('--', 'unknown');
+        const color = mode === 'powersave' ? 'low' : mode === 'performance' ? 'high' : 'medium';
+        return colorize(mode, color);
+    }
+
+    // 靜態及動畫共用採樣值與配色, 靜態輸出不讀寫動畫狀態
+    function metric(unit, classify) {
+        function sample(text) {
+            const value = typeof text === 'string' && text.trim() ? Number(text) : text;
+            return Number.isFinite(value)
+                ? {value, text, unit, color: classify(value)}
+                : {value: null, text: '--', unit, color: 'unknown'};
+        }
+
+        function render(text) {
+            const reading = sample(text);
+            return colorize(reading.text + unit, reading.color);
+        }
+
+        const animate = (field, key, text) => renderNumericValue(field, key, sample(text));
+        return {unit, sample, render, animate};
+    }
+
+    // 一般指標達到上限即為高值, I/O 速度及延遲須嚴格超過上限
+    const thresholds = (medium, high) => value => value < medium ? 'low' : value < high ? 'medium' : 'high';
+    const ioThresholds = (medium, high) => value => value < medium ? 'low' : value > high ? 'high' : 'medium';
+    const metrics = {
+        cpuPower: metric(' W', thresholds(20, 50)),
+        cpuFreq: metric(' MHz', thresholds(1500, 3000)),
+        cpuTemp: metric('°C', thresholds(60, 80)),
+        gpuTemp: metric('°C', thresholds(60, 80)),
+        acpiTemp: metric('°C', thresholds(60, 80)),
+        pchTemp: metric('°C', thresholds(70, 85)),
+        fanRpm: metric('转/分钟', thresholds(1500, 3000)),
+        ssdLife: metric('%', value => value < 50 ? 'high' : value < 80 ? 'medium' : 'low'),
+        ssdTemp: metric('°C', thresholds(50, 70)),
+        ssdLoad: metric('%', thresholds(50, 80)),
+        nsUsage: metric('%', thresholds(80, 90)),
+        ioSpeed: metric('MiB/s', ioThresholds(100, 1000)),
+        ioLatency: metric('ms', ioThresholds(1, 5)),
+        hddTemp: metric('°C', thresholds(40, 50))
+    };
+
+    // Namespace 容量及活躍度依顯示精度上色, 進度條寬度保留原始比例
+    function renderPercentBar(pct, metric) {
+        const valid = Number.isFinite(pct);
+        const reading = metric.sample(valid ? pct.toFixed(2) : null);
+        const color = colorVar(reading.color);
+        const style = valid
+            ? `width:${pct}%; background:${color};`
+            : `width:100%; opacity:0.5; background:repeating-linear-gradient(135deg, transparent 0px, transparent 4px, ${color} 4px, ${color} 6px);`;
+        return {
+            label: colorize(valid ? reading.text + reading.unit : '无法获取', reading.color),
+            bar: `<div style="height:9px; margin:3px 0; background:rgba(128,128,128,0.2); border-radius:3px; overflow:hidden;"><div style="height:100%; ${style}"></div></div>`
+        };
+    }
+
     // 數值動畫狀態限定於 Widget, 節點及指標, Widget 銷毀後可由 GC 回收
     const numericStates = new WeakMap();
     const duration = 340;
     const stagger = 42;
-    const colors = new Set(['low', 'medium', 'high', 'unknown']);
-    const colorVar = color => `var(--pve-manager-status-${color})`;
-    const encode = text => Ext.String.htmlEncode(String(text));
     const numericText = /^-?\d+(?:\.\d+)?$/;
     const glyphWidth = glyph => !glyph ? 0 : glyph === '.' ? 0.5 : glyph === '-' ? 0.6 : 1;
 
@@ -1919,7 +1894,9 @@ cat >> "$pvemanagerlib" << 'EOF'
         return wrap(body, vars);
     }
 
-    window.PVEManagerStatus = {renderNumericValue};
+    window.PVEManagerStatus = {
+        metrics, colorizeCpuMode, colorizeStatus, statusStyle, renderPercentBar, renderNumericValue
+    };
 })();
 EOF
 
