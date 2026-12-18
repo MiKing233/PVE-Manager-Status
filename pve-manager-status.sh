@@ -519,15 +519,17 @@ cat > "$tmpf2" << 'EOF'
                     if (mode === 'performance') return `<span style="color:var(--pve-manager-status-high); font-weight:bold;">${mode}</span>`;
                     return `<span style="color:var(--pve-manager-status-medium); font-weight:bold;">${mode}</span>`;
                 }
-                function colorizeCpuPower(power) {
-                    const powerNum = parseFloat(power);
-                    if (powerNum < 20) return `<span style="color:var(--pve-manager-status-low); font-weight:bold;">${power} W</span>`;
-                    if (powerNum < 50) return `<span style="color:var(--pve-manager-status-medium); font-weight:bold;">${power} W</span>`;
-                    return `<span style="color:var(--pve-manager-status-high); font-weight:bold;">${power} W</span>`;
-                }
-                const w0 = value.split('\n')[0].split(' ')[0];
-                const w1 = value.split('\n')[1].split(' ')[0];
-                return `CPU电源模式: ${colorizeCpuMode(w0)} | CPU功耗: ${colorizeCpuPower(w1)}`
+                const lines = typeof value === 'string' ? value.split('\n') : [];
+                const mode = (lines[0] || '').trim().split(/\s+/)[0];
+                const power = (lines[1] || '').trim().split(/\s+/)[0];
+                const valid = /^\d+(?:\.\d+)?$/.test(power) && Number.isFinite(Number(power));
+                const powerNum = valid ? Number(power) : null;
+                const color = !valid ? 'unknown' : powerNum < 20 ? 'low' : powerNum < 50 ? 'medium' : 'high';
+                const modeText = mode ? colorizeCpuMode(Ext.String.htmlEncode(mode)) :
+                    '<span style="color:var(--pve-manager-status-unknown); font-weight:bold;">--</span>';
+                return `CPU电源模式: ${modeText} | CPU功耗: ${PVEManagerStatus.renderNumericValue(this, 'cpu-power', {
+                    value: powerNum, text: valid ? power : '--', unit: ' W', color
+                })}`;
             }
         },
         {
@@ -537,16 +539,15 @@ cat > "$tmpf2" << 'EOF'
             title: gettext('CPU频率'),
             textField: 'cpufreq',
             renderer:function(value){
-                function colorizeCpuFreq(freq) {
-                    const freqNum = parseFloat(freq);
-                    if (freqNum < 1500) return `<span style="color:var(--pve-manager-status-low); font-weight:bold;">${freq} MHz</span>`;
-                    if (freqNum < 3000) return `<span style="color:var(--pve-manager-status-medium); font-weight:bold;">${freq} MHz</span>`;
-                    return `<span style="color:var(--pve-manager-status-high); font-weight:bold;">${freq} MHz</span>`;
-                }
-                const f0 = value.match(/cpu MHz.*?([\d]+)/)[1];
-                const f1 = value.match(/CPU min MHz.*?([\d]+)/)[1];
-                const f2 = value.match(/CPU max MHz.*?([\d]+)/)[1];
-                return `CPU实时: ${colorizeCpuFreq(f0)} | 最小: ${f1} MHz | 最大: ${f2} MHz `
+                const raw = typeof value === 'string' ? value : '';
+                const f0 = raw.match(/cpu MHz.*?([\d]+)/)?.[1] ?? '--';
+                const f1 = raw.match(/CPU min MHz.*?([\d]+)/)?.[1] ?? '--';
+                const f2 = raw.match(/CPU max MHz.*?([\d]+)/)?.[1] ?? '--';
+                const freqNum = f0 === '--' ? null : Number(f0);
+                const color = !Number.isFinite(freqNum) ? 'unknown' : freqNum < 1500 ? 'low' : freqNum < 3000 ? 'medium' : 'high';
+                return `CPU实时: ${PVEManagerStatus.renderNumericValue(this, 'cpu-frequency', {
+                    value: freqNum, text: f0, unit: ' MHz', color
+                })} | 最小: ${f1} MHz | 最大: ${f2} MHz `;
             }
         },
         {
@@ -1703,7 +1704,7 @@ fi
 # 应用更改
 sed -i "${ln}r $tmpf2" "$pvemanagerlib"
 
-# 支援跟隨 PVE 當前主題切换配色
+# 全域主題配色及數值動畫渲染
 cat >> "$pvemanagerlib" << 'EOF'
 
 ;(() => {
@@ -1733,7 +1734,192 @@ cat >> "$pvemanagerlib" << 'EOF'
             ? `@media ${darkTheme.media} { ${darkColors} }`
             : darkColors;
     }
+
+    // 數值動畫樣式及 Keyframes 定義
+    style.textContent += `
+        .pms-number {
+            font-weight: bold;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+        }
+        .pms-number-track {
+            display: inline-flex;
+            align-items: baseline;
+            vertical-align: baseline;
+            --pms-ease: cubic-bezier(.22,.75,.25,1);
+        }
+        .pms-number-cell {
+            display: inline-grid;
+            grid-template-columns: minmax(0, 1fr);
+            overflow: hidden;
+            flex: none;
+            width: var(--pms-width-to);
+            line-height: inherit;
+        }
+        .pms-number-glyph {
+            grid-area: 1 / 1;
+            justify-self: center;
+            white-space: nowrap;
+        }
+        .pms-number-unit { white-space: pre; }
+        .pms-number-old {
+            color: var(--pms-old-color);
+            animation: pms-number-out var(--pms-duration) var(--pms-ease) var(--pms-delay) both;
+            user-select: none;
+            pointer-events: none;
+        }
+        .pms-number-new {
+            color: var(--pms-new-color);
+            animation: pms-number-in var(--pms-duration) var(--pms-ease) var(--pms-delay) both;
+        }
+        .pms-number-tone {
+            animation: pms-number-tone var(--pms-duration) var(--pms-ease) var(--pms-delay) both;
+        }
+        .pms-number-width {
+            animation: pms-number-width var(--pms-duration) var(--pms-ease) var(--pms-delay) both;
+        }
+        .pms-number-old.pms-number-dot { animation-name: pms-number-fade-out; }
+        .pms-number-new.pms-number-dot { animation-name: pms-number-fade-in; }
+        @keyframes pms-number-out {
+            from { transform: translateY(0); opacity: 1; }
+            to { transform: translateY(var(--pms-out)); opacity: 0; visibility: hidden; }
+        }
+        @keyframes pms-number-in {
+            from { transform: translateY(var(--pms-in)); opacity: 0; }
+            to { transform: translateY(0); opacity: 1; }
+        }
+        @keyframes pms-number-tone {
+            from { color: var(--pms-old-color); }
+            to { color: var(--pms-new-color); }
+        }
+        @keyframes pms-number-width {
+            from { width: var(--pms-width-from); }
+            to { width: var(--pms-width-to); }
+        }
+        @keyframes pms-number-fade-out {
+            from { opacity: 1; }
+            to { opacity: 0; visibility: hidden; }
+        }
+        @keyframes pms-number-fade-in {
+            from { opacity: 0; }
+            to { opacity: 1; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .pms-number-track * { animation: none !important; }
+            .pms-number-old { visibility: hidden !important; }
+        }
+    `;
     document.head.appendChild(style);
+
+    // 數值動畫狀態限定於 Widget, 節點及指標, Widget 銷毀後可由 GC 回收
+    const numericStates = new WeakMap();
+    const duration = 340;
+    const stagger = 42;
+    const colors = new Set(['low', 'medium', 'high', 'unknown']);
+    const colorVar = color => `var(--pve-manager-status-${color})`;
+    const encode = text => Ext.String.htmlEncode(String(text));
+    const numericText = /^-?\d+(?:\.\d+)?$/;
+    const glyphWidth = glyph => !glyph ? 0 : glyph === '.' ? 0.5 : glyph === '-' ? 0.6 : 1;
+
+    function alignNumericGlyphs(oldText, newText) {
+        // 無效值的短橫線採用左對齊; 有效數值以位權對齊
+        if (!numericText.test(oldText) || !numericText.test(newText)) {
+            return Array.from({length: Math.max(oldText.length, newText.length)}, (_, i) =>
+                [oldText[i] || '', newText[i] || '']);
+        }
+        const split = text => {
+            const negative = text.startsWith('-');
+            const [integer, fraction = ''] = (negative ? text.slice(1) : text).split('.');
+            return {sign: negative ? '-' : '', integer, fraction};
+        };
+        const a = split(oldText), b = split(newText);
+        const width = Math.max(a.integer.length, b.integer.length);
+        const left = a.integer.padStart(width, ' '), right = b.integer.padStart(width, ' ');
+        const pairs = Array.from({length: width}, (_, i) => [left[i].trim(), right[i].trim()]);
+        if (a.sign || b.sign) pairs.unshift([a.sign, b.sign]);
+        if (a.fraction || b.fraction) {
+            pairs.push([a.fraction ? '.' : '', b.fraction ? '.' : '']);
+            for (let i = 0; i < Math.max(a.fraction.length, b.fraction.length); i++) {
+                pairs.push([a.fraction[i] || '', b.fraction[i] || '']);
+            }
+        }
+        return pairs;
+    }
+
+    // 共用數值渲染函式, 支援靜態渲染及逐位過渡動畫
+    function renderNumericValue(field, key, {value, text, unit = '', color, animate = true}) {
+        const current = {
+            value: Number.isFinite(value) ? value : null,
+            text: String(text ?? '--'), unit: String(unit),
+            color: colors.has(color) ? color : 'unknown'
+        };
+        const supported = text => text.length <= 24 && (numericText.test(text) || text === '--');
+        const plain = () => `<span class="pms-number" style="color:${colorVar(current.color)}">${encode(current.text + current.unit)}</span>`;
+        // 靜態渲染不得覆蓋同一 Widget 的動畫狀態 (供後續 Tooltip 復用)
+        if (!supported(current.text)) {
+            if (animate && field && typeof field === 'object') numericStates.get(field)?.metrics.delete(key);
+            return plain();
+        }
+        const glyph = (text, classes = '') => `<span class="pms-number-glyph${classes ? ' ' + classes : ''}">${encode(text)}</span>`;
+        const cell = (before, after, delay, body, animated = false) => {
+            const w0 = glyphWidth(before), w1 = glyphWidth(after);
+            const sizing = `--pms-width-from:${w0}ch;--pms-width-to:${w1}ch;--pms-delay:${delay}ms`;
+            return `<span class="pms-number-cell${animated && w0 !== w1 ? ' pms-number-width' : ''}" style="${sizing}">${body}</span>`;
+        };
+        const wrap = (body, vars) => `<span class="pms-number" style="${vars}" role="img" aria-label="${encode(current.text + current.unit)}"><span class="pms-number-track" aria-hidden="true">${body}</span></span>`;
+        const steady = () => wrap([...current.text].map(c => cell(c, c, 0, glyph(c))).join('') +
+            `<span class="pms-number-unit">${encode(current.unit)}</span>`, `color:${colorVar(current.color)}`);
+
+        if (!animate) return steady();
+        const panel = field?.up?.('pveNodeStatus');
+        const node = panel?.pveSelNode?.data?.node;
+        if (!panel || !node || field.destroyed || field.destroying) {
+            if (field && typeof field === 'object') numericStates.delete(field);
+            return steady();
+        }
+        const now = performance.now();
+        let state = numericStates.get(field);
+        if (!state || state.panel !== panel || state.node !== node) {
+            state = {panel, node, metrics: new Map()};
+            numericStates.set(field, state);
+        }
+        const previous = state.metrics.get(key);
+        current.at = now;
+        current.end = now;
+        state.metrics.set(key, current);
+        // 背景頁面, 未知初始狀態, 快速重入與長時間離開後, 直接顯示新值
+        if (document.hidden || (field.isVisible && !field.isVisible(true))) {
+            state.metrics.delete(key);
+            return steady();
+        }
+        if (!previous || now - previous.at > 10000 || now < previous.end ||
+            previous.unit !== current.unit || !supported(previous.text) ||
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches ||
+            (previous.text === current.text && previous.color === current.color)) return steady();
+
+        // 方向由數值決定, 不比較個別數位; 無效值恢復固定向上, 失效固定向下
+        const up = previous.value === null ? true : current.value === null ? false : current.value >= previous.value;
+        const tint = previous.color !== current.color;
+        const pairs = alignNumericGlyphs(previous.text, current.text);
+        const tokens = pairs.map(([before, after]) => ({before, after, changed: before !== after}));
+        if (current.unit) tokens.push({before: current.unit, after: current.unit, unit: true});
+        const active = tokens.filter(token => token.changed || tint);
+        if (!up) active.reverse();
+        active.forEach((token, i) => { token.delay = i * stagger; });
+        current.end = now + duration + Math.max(0, active.length - 1) * stagger;
+        const body = tokens.map(({before, after, changed, unit, delay = 0}) => {
+            const tone = tint ? ' pms-number-tone' : '';
+            if (unit) return `<span class="pms-number-unit${tone}" style="--pms-delay:${delay}ms">${encode(after)}</span>`;
+            if (!changed) return cell(before, after, delay, glyph(after, tint ? 'pms-number-tone' : ''));
+            const old = before ? glyph(before, 'pms-number-old' + (before === '.' ? ' pms-number-dot' : '')) : '';
+            const next = after ? glyph(after, 'pms-number-new' + (after === '.' ? ' pms-number-dot' : '')) : '';
+            return cell(before, after, delay, old + next, true);
+        }).join('');
+        const vars = `color:${colorVar(current.color)};--pms-old-color:${colorVar(previous.color)};--pms-new-color:${colorVar(current.color)};--pms-duration:${duration}ms;--pms-in:${up ? 100 : -100}%;--pms-out:${up ? -100 : 100}%`;
+        return wrap(body, vars);
+    }
+
+    window.PVEManagerStatus = {renderNumericValue};
 })();
 EOF
 
