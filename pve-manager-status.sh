@@ -546,6 +546,7 @@ cat > "$tmpf2" << 'EOF'
             textField: 'sensors',
             renderer: function(value) {
                 const {cpuTemp, gpuTemp, acpiTemp, pchTemp, fanRpm} = PVEManagerStatus.metrics;
+                const animate = PVEManagerStatus.numericBatch(this);
                 if (typeof value !== 'string' || !value) return '';
                 value = value.replace(/Â/g, '').replace(/\r\n/g, '\n');
                 const blocks = value.split(/(?:^|\n)(?:[ \t]*\n)+/);
@@ -563,13 +564,21 @@ cat > "$tmpf2" << 'EOF'
                     }
                 };
 
-                function collectTemps(block, pattern, temps) {
-                    for (const temp of block.matchAll(pattern)) {
-                        temps.push(temp[1].replace(/^\+/, ''));
+                // 以晶片名稱及原始標籤識別感測器, 避免顯示順序變動時混用讀數
+                const counts = new Map();
+                function reading(chip, label, text) {
+                    const key = `${chip}:${label.trim()}`;
+                    counts.set(key, (counts.get(key) || 0) + 1);
+                    return {key, text};
+                }
+
+                function collectTemps(block, chip, pattern, temps) {
+                    for (const [, label, temp] of block.matchAll(pattern)) {
+                        temps.push(reading(chip, label, temp.replace(/^\+/, '')));
                     }
                 }
 
-                const tempPattern = /^temp\d+:[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm;
+                const tempPattern = /^(temp\d+):[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm;
                 for (const block of blocks) {
                     const chip = block.split('\n', 1)[0];
                     if (/^(?:coretemp-isa|k10temp-pci)-[0-9a-fA-F]{4}$/.test(chip)) {
@@ -583,27 +592,27 @@ cat > "$tmpf2" << 'EOF'
                             const packageId = block.match(/^Package id (\d+):/m);
                             if (packageId) cpu.id = Number(packageId[1]);
                         }
-                        collectTemps(block, /^(?:Package id \d+|Tctl):[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm, cpu.packages);
+                        collectTemps(block, chip, /^(Package id \d+|Tctl):[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm, cpu.packages);
                         for (const core of block.matchAll(/^Core (\d+):[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm)) {
                             cpu.cores.push({
                                 id: Number(core[1]),
-                                temp: core[2].replace(/^\+/, '')
+                                temp: reading(chip, `Core ${core[1]}`, core[2].replace(/^\+/, ''))
                             });
                         }
                         sensorData.cpu.push(cpu);
                     } else if (/^amdgpu-pci-\w+$/.test(chip)) {
-                        collectTemps(block, /^edge:[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm, sensorData.gpu);
+                        collectTemps(block, chip, /^(edge):[ \t]*([+-]?\d+(?:\.\d+)?)[ \t]*°C/gm, sensorData.gpu);
                     } else if (/^acpitz-acpi-\d+$/.test(chip)) {
-                        collectTemps(block, tempPattern, sensorData.acpi);
+                        collectTemps(block, chip, tempPattern, sensorData.acpi);
                     } else if (/^pch_[a-z0-9_]+-virtual-\d+$/.test(chip)) {
-                        collectTemps(block, tempPattern, sensorData.pch);
+                        collectTemps(block, chip, tempPattern, sensorData.pch);
                     } else if (/^(?:[a-zA-Z]{2,3}\d{4}|dell_smm)-isa-\w{4}$/.test(chip)) {
                         const fans = sensorData.fans;
                         for (const fan of block.matchAll(/^([^:\n]+):[ \t]*(\d+)[ \t]+RPM\b/gm)) {
                             const label = fan[1].toLowerCase();
-                            const rpm = fan[2];
+                            const rpm = reading(chip, fan[1], fan[2]);
                             fans.hasReadings = true;
-                            if (Number(rpm) === 0) continue;
+                            if (Number(rpm.text) === 0) continue;
 
                             if (label.includes('pump') || label.includes('opt')) {
                                 fans.pump.push(rpm);
@@ -628,34 +637,40 @@ cat > "$tmpf2" << 'EOF'
                 }
                 cpuData.sort((a, b) => a.id - b.id);
 
+                // 同一晶片的重名讀數無法可靠配對, 僅對這些讀數使用靜態渲染
+                const render = metric => ({key, text}) => counts.get(key) === 1
+                    ? animate(metric, key, text) : metric.render(text);
+                const renderCpuTemp = render(cpuTemp);
+                const renderFan = render(fanRpm);
+
                 const mainItems = [];
                 for (const cpu of cpuData) {
                     for (const packageTemp of cpu.packages) {
-                        mainItems.push(`CPU ${cpu.id}: ${cpuTemp.render(packageTemp)}`);
+                        mainItems.push(`CPU ${cpu.id}: ${renderCpuTemp(packageTemp)}`);
                     }
                 }
                 if (gpuTemps.length > 0) {
-                    mainItems.push(`核显: ${gpuTemps.map(gpuTemp.render).join(', ')}`);
+                    mainItems.push(`核显: ${gpuTemps.map(render(gpuTemp)).join(', ')}`);
                 }
                 if (acpiTemps.length > 0) {
-                    mainItems.push(`主板: ${acpiTemps.map(acpiTemp.render).join(', ')}`);
+                    mainItems.push(`主板: ${acpiTemps.map(render(acpiTemp)).join(', ')}`);
                 }
                 if (pchTemps.length > 0) {
-                    mainItems.push(`PCH: ${pchTemps.map(pchTemp.render).join(', ')}`);
+                    mainItems.push(`PCH: ${pchTemps.map(render(pchTemp)).join(', ')}`);
                 }
                 const fanItems = [];
                 if (fans.cpu.length > 0) {
-                    fanItems.push(`CPU-${fans.cpu.map(fanRpm.render).join(', ')}`);
+                    fanItems.push(`CPU-${fans.cpu.map(renderFan).join(', ')}`);
                 }
                 if (fans.motherboard.length > 0) {
-                    fanItems.push(`主板-${fans.motherboard.map(fanRpm.render).join(', ')}`);
+                    fanItems.push(`主板-${fans.motherboard.map(renderFan).join(', ')}`);
                 }
                 if (fans.pump.length > 0) {
-                    fanItems.push(`水冷-${fans.pump.map(fanRpm.render).join(', ')}`);
+                    fanItems.push(`水冷-${fans.pump.map(renderFan).join(', ')}`);
                 }
                 if (fans.system.length > 0) {
                     const prefix = fans.cpu.length > 0 || fans.pump.length > 0 ? '系统-' : '';
-                    fanItems.push(prefix + fans.system.map(fanRpm.render).join(', '));
+                    fanItems.push(prefix + fans.system.map(renderFan).join(', '));
                 }
                 if (fanItems.length > 0) {
                     mainItems.push(`风扇: ${fanItems.join(', ')}`);
@@ -673,7 +688,7 @@ cat > "$tmpf2" << 'EOF'
                     for (let i = 0; i < cpu.cores.length; i += 4) {
                         const prefix = multiCpu && i === 0 ? `CPU ${cpu.id} / ` : '';
                         lines.push(prefix + cpu.cores.slice(i, i + 4).map(core =>
-                            `核心 ${core.id}: ${cpuTemp.render(core.temp)}`
+                            `核心 ${core.id}: ${renderCpuTemp(core.temp)}`
                         ).join(' | '));
                     }
                 }
@@ -689,21 +704,25 @@ cat > "$tmpf2" << 'EOF'
             textField: 'cpufreq',
             renderer: function(value) {
                 const {cpuFreq} = PVEManagerStatus.metrics;
-                const freqMatches = value.matchAll(/^cpu MHz\s*:\s*([\d\.]+)/gm);
-                const frequencies = [];
+                const animate = PVEManagerStatus.numericBatch(this);
 
-                for (const match of freqMatches) {
-                    const coreNum = frequencies.length + 1;
-                    frequencies.push(`线程 ${coreNum}: ${cpuFreq.render(parseInt(match[1]))}`);
-                }
+                // 保留無效讀數的執行緒位置, 避免後續頻率錯位
+                const raw = typeof value === 'string' ? value : '';
+                const frequencies = Array.from(raw.matchAll(/^cpu MHz[ \t]*:[ \t]*([^\r\n]*)/gm),
+                    ([, text]) => /^\d+(?:\.\d+)?[ \t]*$/.test(text) ? parseInt(text, 10) : null);
 
                 if (frequencies.length === 0) {
                     return '无法获取CPU频率信息';
                 }
 
+                // API 僅提供依序排列的頻率, 執行緒數量改變時重新建立動畫基準
                 const groupedFreqs = [];
                 for (let i = 0; i < frequencies.length; i += 4) {
-                    const group = frequencies.slice(i, i + 4);
+                    const group = frequencies.slice(i, i + 4).map((freq, offset) => {
+                        const thread = i + offset + 1;
+                        const key = `thread:${frequencies.length}:${thread}`;
+                        return `线程 ${thread}: ${animate(cpuFreq, key, freq)}`;
+                    });
                     groupedFreqs.push(group.join(' | '));
                 }
 
@@ -1796,6 +1815,34 @@ cat >> "$pvemanagerlib" << 'EOF'
     const numericText = /^-?\d+(?:\.\d+)?$/;
     const glyphWidth = glyph => !glyph ? 0 : glyph === '.' ? 0.5 : glyph === '-' ? 0.6 : 1;
 
+    // 同一組讀數共用節點, 可見性及採樣時間, 避免逐核心查詢 Widget
+    function numericContext(field, batch = false) {
+        const panel = field?.up?.('pveNodeStatus');
+        const node = panel?.pveSelNode?.data?.node;
+        if (!panel || !node || field.destroyed || field.destroying ||
+            document.hidden || (field.isVisible && !field.isVisible(true))) {
+            numericStates.delete(field);
+            return null;
+        }
+        let state = numericStates.get(field);
+        if (!state || state.panel !== panel || state.node !== node) {
+            state = {panel, node, metrics: new Map()};
+            numericStates.set(field, state);
+        }
+        const previous = state.metrics;
+        if (batch) state.metrics = new Map();
+        const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        return {previous, metrics: state.metrics, now: performance.now(), reduced};
+    }
+
+    // 每次刷新只保留本輪顯示的指標, 停轉或消失後再出現的讀數從靜態開始
+    function numericBatch(field) {
+        const batch = numericContext(field, true);
+        return (metric, key, text) => batch
+            ? renderNumericValue(field, key, metric.sample(text), batch)
+            : metric.render(text);
+    }
+
     function alignNumericGlyphs(oldText, newText) {
         // 無效值的短橫線採用左對齊; 有效數值以位權對齊
         if (!numericText.test(oldText) || !numericText.test(newText)) {
@@ -1822,7 +1869,7 @@ cat >> "$pvemanagerlib" << 'EOF'
     }
 
     // 共用數值渲染函式, 支援靜態渲染及逐位過渡動畫
-    function renderNumericValue(field, key, {value, text, unit = '', color, animate = true}) {
+    function renderNumericValue(field, key, {value, text, unit = '', color, animate = true}, batch) {
         const current = {
             value: Number.isFinite(value) ? value : null,
             text: String(text ?? '--'), unit: String(unit),
@@ -1846,31 +1893,20 @@ cat >> "$pvemanagerlib" << 'EOF'
             `<span class="pms-number-unit">${encode(current.unit)}</span>`, `color:${colorVar(current.color)}`);
 
         if (!animate) return steady();
-        const panel = field?.up?.('pveNodeStatus');
-        const node = panel?.pveSelNode?.data?.node;
-        if (!panel || !node || field.destroyed || field.destroying) {
-            if (field && typeof field === 'object') numericStates.delete(field);
-            return steady();
-        }
-        const now = performance.now();
-        let state = numericStates.get(field);
-        if (!state || state.panel !== panel || state.node !== node) {
-            state = {panel, node, metrics: new Map()};
-            numericStates.set(field, state);
-        }
-        const previous = state.metrics.get(key);
+
+        // 背景頁面, 未知初始狀態, 快速重入與長時間離開後, 直接顯示新值
+        const context = batch || numericContext(field);
+        if (!context) return steady();
+        const {now, metrics, reduced} = context;
+        const previous = context.previous.get(key);
         current.at = now;
         current.end = now;
-        state.metrics.set(key, current);
-        // 背景頁面, 未知初始狀態, 快速重入與長時間離開後, 直接顯示新值
-        if (document.hidden || (field.isVisible && !field.isVisible(true))) {
-            state.metrics.delete(key);
-            return steady();
-        }
-        if (!previous || now - previous.at > 10000 || now < previous.end ||
+        metrics.set(key, current);
+
+        // 批次渲染時僅為需要過渡的讀數建立逐位元素
+        if (!previous || reduced || now - previous.at > 10000 || now < previous.end ||
             previous.unit !== current.unit || !supported(previous.text) ||
-            window.matchMedia('(prefers-reduced-motion: reduce)').matches ||
-            (previous.text === current.text && previous.color === current.color)) return steady();
+            (previous.text === current.text && previous.color === current.color)) return batch ? plain() : steady();
 
         // 方向由數值決定, 不比較個別數位; 無效值恢復固定向上, 失效固定向下
         const up = previous.value === null ? true : current.value === null ? false : current.value >= previous.value;
@@ -1895,7 +1931,7 @@ cat >> "$pvemanagerlib" << 'EOF'
     }
 
     window.PVEManagerStatus = {
-        metrics, colorizeCpuMode, colorizeStatus, statusStyle, renderPercentBar, renderNumericValue
+        metrics, colorizeCpuMode, colorizeStatus, statusStyle, renderPercentBar, renderNumericValue, numericBatch
     };
 })();
 EOF
