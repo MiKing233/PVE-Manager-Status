@@ -287,8 +287,9 @@ cat > "$tmpf1" << 'EOF'
         my $cpupowers = `sudo turbostat -S -q -s PkgWatt -i 0.1 -n 1 -c package | grep -v PkgWatt`;
         $res->{cpupower} = $cpumodes . $cpupowers;
 
+        # 保留邏輯 CPU 編號, 供前端配對同一執行緒的頻率讀數
         my $cpufreqs = `lscpu | grep MHz`;
-        my $threadfreqs = `cat /proc/cpuinfo | grep -i "cpu MHz"`;
+        my $threadfreqs = `grep -Ei '^(processor|cpu MHz)[[:blank:]]*:' /proc/cpuinfo`;
         $res->{cpufreq} = $cpufreqs . $threadfreqs;
 
         $res->{sensors} = `sudo sensors`;
@@ -708,20 +709,29 @@ cat > "$tmpf2" << 'EOF'
 
                 // 保留無效讀數的執行緒位置, 避免後續頻率錯位
                 const raw = typeof value === 'string' ? value : '';
-                const frequencies = Array.from(raw.matchAll(/^cpu MHz[ \t]*:[ \t]*([^\r\n]*)/gm),
-                    ([, text]) => /^\d+(?:\.\d+)?[ \t]*$/.test(text) ? parseInt(text, 10) : null);
+                const pattern = /^(?:processor[ \t]*:[ \t]*(\d+)[ \t]*\r?\n)?cpu MHz[ \t]*:[ \t]*([^\r\n]*)/gm;
+                const frequencies = Array.from(raw.matchAll(pattern), ([, id, text]) => ({
+                    id: id === undefined ? null : Number(id),
+                    freq: /^\d+(?:\.\d+)?[ \t]*$/.test(text) ? parseInt(text, 10) : null
+                }));
 
                 if (frequencies.length === 0) {
                     return '无法获取CPU频率信息';
                 }
 
-                // API 僅提供依序排列的頻率, 執行緒數量改變時重新建立動畫基準
+                // 舊版節點沿用位置配對, 新版編號缺失或重複時僅顯示本輪讀數
+                const legacy = !/^processor[ \t]*:/im.test(raw);
+                const identified = !legacy && frequencies.every(({id}) => Number.isSafeInteger(id)) &&
+                    new Set(frequencies.map(({id}) => id)).size === frequencies.length;
+                if (identified) frequencies.sort((a, b) => a.id - b.id);
+
                 const groupedFreqs = [];
                 for (let i = 0; i < frequencies.length; i += 4) {
-                    const group = frequencies.slice(i, i + 4).map((freq, offset) => {
-                        const thread = i + offset + 1;
-                        const key = `thread:${frequencies.length}:${thread}`;
-                        return `线程 ${thread}: ${animate(cpuFreq, key, freq)}`;
+                    const group = frequencies.slice(i, i + 4).map(({id, freq}, offset) => {
+                        const thread = identified ? id + 1 : i + offset + 1;
+                        const key = identified ? `cpu:${id}` : `thread:${frequencies.length}:${thread}`;
+                        const reading = identified || legacy ? animate(cpuFreq, key, freq) : cpuFreq.render(freq);
+                        return `线程 ${thread}: ${reading}`;
                     });
                     groupedFreqs.push(group.join(' | '));
                 }
@@ -1705,6 +1715,13 @@ cat >> "$pvemanagerlib" << 'EOF'
         .pms-number-width {
             animation: pms-number-width var(--pms-duration) var(--pms-ease) var(--pms-delay) both;
         }
+
+        /* 同組讀數同步伸縮, 僅字形滾動和變色保留逐位延遲 */
+        .pms-number-width.pms-number-sync {
+            animation-delay: 0ms;
+            animation-timing-function: ease-in-out;
+        }
+
         .pms-number-old.pms-number-dot { animation-name: pms-number-fade-out; }
         .pms-number-new.pms-number-dot { animation-name: pms-number-fade-in; }
         @keyframes pms-number-out {
@@ -1886,7 +1903,8 @@ cat >> "$pvemanagerlib" << 'EOF'
         const cell = (before, after, delay, body, animated = false) => {
             const w0 = glyphWidth(before), w1 = glyphWidth(after);
             const sizing = `--pms-width-from:${w0}ch;--pms-width-to:${w1}ch;--pms-delay:${delay}ms`;
-            return `<span class="pms-number-cell${animated && w0 !== w1 ? ' pms-number-width' : ''}" style="${sizing}">${body}</span>`;
+            const widthClass = batch ? ' pms-number-width pms-number-sync' : ' pms-number-width';
+            return `<span class="pms-number-cell${animated && w0 !== w1 ? widthClass : ''}" style="${sizing}">${body}</span>`;
         };
         const wrap = (body, vars) => `<span class="pms-number" style="${vars}" role="img" aria-label="${encode(current.text + current.unit)}"><span class="pms-number-track" aria-hidden="true">${body}</span></span>`;
         const steady = () => wrap([...current.text].map(c => cell(c, c, 0, glyph(c))).join('') +
