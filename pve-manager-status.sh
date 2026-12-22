@@ -287,9 +287,31 @@ cat > "$tmpf1" << 'EOF'
         my $cpupowers = `sudo turbostat -S -q -s PkgWatt -i 0.1 -n 1 -c package | grep -v PkgWatt`;
         $res->{cpupower} = $cpumodes . $cpupowers;
 
-        # 保留邏輯 CPU 編號, 供前端配對同一執行緒的頻率讀數
-        my $cpufreqs = `lscpu | grep MHz`;
-        my $threadfreqs = `grep -Ei '^(processor|cpu MHz)[[:blank:]]*:' /proc/cpuinfo`;
+        # 按實體封裝編號彙整頻率範圍, 保留無法辨識封裝的讀數供全機統計
+        use List::Util ();
+        my %pms_limits;
+        for my $row (`LC_ALL=C lscpu --physical --parse=SOCKET,MINMHZ,MAXMHZ`) {
+            next unless $row =~ /^(\d+|-),([^,]*),([^,\r\n]*)$/;
+            my ($socket, $low, $high) = ($1, $2, $3);
+            push @{$pms_limits{$socket}->{min}}, $low;
+            push @{$pms_limits{$socket}->{max}}, $high;
+        }
+
+        # 標記缺失的上下限, 避免合併時把部分讀數當成全機範圍
+        my $cpufreqs = '';
+        for my $socket (sort keys %pms_limits) {
+            for my $side (qw(min max)) {
+                my $values = $pms_limits{$socket}->{$side};
+                my $mhz = '--';
+                unless (grep { !/^\d+(?:\.\d+)?$/ || $_ <= 0 } @$values) {
+                    $mhz = $side eq 'min' ? List::Util::min(@$values) : List::Util::max(@$values);
+                }
+                $cpufreqs .= "CPU $socket $side MHz: $mhz\n";
+            }
+        }
+
+        # 保留邏輯 CPU 及實體封裝編號, 供前端配對執行緒和計算平均頻率
+        my $threadfreqs = `grep -Ei '^(processor|cpu MHz|physical id)[[:blank:]]*:' /proc/cpuinfo`;
         $res->{cpufreq} = $cpufreqs . $threadfreqs;
 
         $res->{sensors} = `sudo sensors`;
@@ -531,12 +553,7 @@ cat > "$tmpf2" << 'EOF'
             title: gettext('CPU频率'),
             textField: 'cpufreq',
             renderer:function(value){
-                const raw = typeof value === 'string' ? value : '';
-                const f0 = raw.match(/cpu MHz.*?([\d]+)/)?.[1] ?? '--';
-                const f1 = raw.match(/CPU min MHz.*?([\d]+)/)?.[1] ?? '--';
-                const f2 = raw.match(/CPU max MHz.*?([\d]+)/)?.[1] ?? '--';
-                const realtime = PVEManagerStatus.metrics.cpuFreq.animate(this, 'cpu-frequency', f0);
-                return `CPU实时: ${realtime} | 最小: ${f1} MHz | 最大: ${f2} MHz `;
+                return PVEManagerStatus.renderCpuFrequencies(this, value);
             }
         },
         {
@@ -644,10 +661,14 @@ cat > "$tmpf2" << 'EOF'
                 const renderCpuTemp = render(cpuTemp);
                 const renderFan = render(fanRpm);
 
+                // 依當前節點的拓撲顯示 CPU 編號, 避免個別感測器缺失時改名
+                const multiCpu = PVEManagerStatus.hasMultipleCpus(this, cpuData.length);
+
                 const mainItems = [];
                 for (const cpu of cpuData) {
                     for (const packageTemp of cpu.packages) {
-                        mainItems.push(`CPU ${cpu.id}: ${renderCpuTemp(packageTemp)}`);
+                        const label = multiCpu ? `CPU ${cpu.id}` : 'CPU';
+                        mainItems.push(`${label}: ${renderCpuTemp(packageTemp)}`);
                     }
                 }
                 if (gpuTemps.length > 0) {
@@ -683,7 +704,6 @@ cat > "$tmpf2" << 'EOF'
                 if (mainItems.length > 0) {
                     lines.push(mainItems.join(' | '));
                 }
-                const multiCpu = cpuData.filter(cpu => cpu.packages.length > 0 || cpu.cores.length > 1).length > 1;
                 for (const cpu of cpuData) {
                     if (cpu.cores.length <= 1) continue;
                     for (let i = 0; i < cpu.cores.length; i += 4) {
@@ -707,30 +727,17 @@ cat > "$tmpf2" << 'EOF'
                 const {cpuFreq} = PVEManagerStatus.metrics;
                 const animate = PVEManagerStatus.numericBatch(this);
 
-                // 保留無效讀數的執行緒位置, 避免後續頻率錯位
-                const raw = typeof value === 'string' ? value : '';
-                const pattern = /^(?:processor[ \t]*:[ \t]*(\d+)[ \t]*\r?\n)?cpu MHz[ \t]*:[ \t]*([^\r\n]*)/gm;
-                const frequencies = Array.from(raw.matchAll(pattern), ([, id, text]) => ({
-                    id: id === undefined ? null : Number(id),
-                    freq: /^\d+(?:\.\d+)?[ \t]*$/.test(text) ? parseInt(text, 10) : null
-                }));
-
+                const {frequencies, identified} = PVEManagerStatus.cpuFrequencies(value);
                 if (frequencies.length === 0) {
                     return '无法获取CPU频率信息';
                 }
 
-                // 舊版節點沿用位置配對, 新版編號缺失或重複時僅顯示本輪讀數
-                const legacy = !/^processor[ \t]*:/im.test(raw);
-                const identified = !legacy && frequencies.every(({id}) => Number.isSafeInteger(id)) &&
-                    new Set(frequencies.map(({id}) => id)).size === frequencies.length;
-                if (identified) frequencies.sort((a, b) => a.id - b.id);
-
                 const groupedFreqs = [];
                 for (let i = 0; i < frequencies.length; i += 4) {
-                    const group = frequencies.slice(i, i + 4).map(({id, freq}, offset) => {
+                    const group = frequencies.slice(i, i + 4).map(({id, mhz}, offset) => {
                         const thread = identified ? id + 1 : i + offset + 1;
-                        const key = identified ? `cpu:${id}` : `thread:${frequencies.length}:${thread}`;
-                        const reading = identified || legacy ? animate(cpuFreq, key, freq) : cpuFreq.render(freq);
+                        const freq = mhz === null ? null : Math.trunc(mhz);
+                        const reading = identified ? animate(cpuFreq, `cpu:${id}`, freq) : cpuFreq.render(freq);
                         return `线程 ${thread}: ${reading}`;
                     });
                     groupedFreqs.push(group.join(' | '));
@@ -1773,6 +1780,96 @@ cat >> "$pvemanagerlib" << 'EOF'
         return colorize(mode, color);
     }
 
+    // 平均頻率及執行緒列表共用最近一筆採樣, 不依賴欄位的渲染順序
+    let lastCpuSample;
+    function cpuFrequencies(value) {
+        const raw = typeof value === 'string' ? value : '';
+        if (lastCpuSample?.raw === raw) return lastCpuSample;
+
+        // 以 processor 區隔記錄, physical id 可位於 cpu MHz 之前或之後
+        const records = [];
+        const fields = /^(processor|physical id|cpu MHz)[ \t]*:[ \t]*([^\r\n]*)/gm;
+        const parseId = text => /^\d+$/.test(text) && Number.isSafeInteger(Number(text)) ? Number(text) : null;
+        let cpu;
+        for (const [, name, input] of raw.matchAll(fields)) {
+            const text = input.trim();
+            if (name === 'processor') {
+                cpu = {id: parseId(text), packageId: null};
+                records.push(cpu);
+            } else if (name === 'physical id') {
+                if (cpu) cpu.packageId = parseId(text);
+            } else {
+                if (!cpu || cpu.mhz !== undefined) {
+                    cpu = {id: null, packageId: null};
+                    records.push(cpu);
+                }
+                const mhz = /^\d+(?:\.\d+)?$/.test(text) ? Number(text) : NaN;
+                cpu.mhz = Number.isFinite(mhz) ? mhz : null;
+            }
+        }
+
+        // 邏輯 CPU 編號缺失或重複時, 僅靜態顯示本輪執行緒讀數
+        const identified = records.length > 0 && records.every(({id}) => id !== null) &&
+            new Set(records.map(({id}) => id)).size === records.length;
+        const frequencies = records.filter(cpu => cpu.mhz !== undefined);
+        if (identified) frequencies.sort((a, b) => a.id - b.id);
+
+        // 封裝資訊不完整時改算全機平均, 邏輯編號有歧義時暫停計算
+        const grouped = identified && records.every(cpu => cpu.packageId !== null);
+        const totals = new Map();
+        for (const {packageId, mhz} of records) {
+            const id = grouped ? packageId : null;
+            if (!totals.has(id)) totals.set(id, {khz: 0, count: 0});
+            if (!identified || !Number.isFinite(mhz)) continue;
+            const total = totals.get(id);
+            total.khz += Math.round(mhz * 1000);
+            total.count++;
+        }
+
+        // 拓撲不完整時才合併各路上下限, 任一路缺值則該側維持未知
+        if (!totals.size) totals.set(null, {khz: 0, count: 0});
+        const bounds = /^CPU (\d+|-) (min|max) MHz: (\d+(?:\.\d+)?|--)\r?$/gm;
+        for (const [, socket, side, value] of raw.matchAll(bounds)) {
+            const total = totals.get(grouped ? parseId(socket) : null);
+            if (!total || total[side] === null) continue;
+            const mhz = Math.trunc(Number(value));
+            const merge = side === 'min' ? Math.min : Math.max;
+            total[side] = Number.isSafeInteger(mhz) && mhz > 0 ? merge(total[side] ?? mhz, mhz) : null;
+        }
+
+        // 以 kHz 加總再四捨五入至整數 MHz, 整個封裝缺少有效讀數時保留 --
+        const averages = Array.from(totals, ([id, {khz, count, min, max}]) => ({
+            id, min, max, mhz: count ? Math.round(khz / (count * 1000)) : null
+        })).sort((a, b) => a.id - b.id);
+        lastCpuSample = {raw, frequencies, identified, averages};
+        return lastCpuSample;
+    }
+
+    // 從當前節點的狀態資料判斷路數, 拓撲未知時才以感測器數量推斷
+    function hasMultipleCpus(field, sensorCount, sample) {
+        const panel = field.ownerCt;
+        const sockets = Number(panel?.getRecordValue?.('cpuinfo')?.sockets);
+        if (sockets > 1) return true;
+        const data = sample ?? cpuFrequencies(panel?.getRecordValue?.('cpufreq'));
+        if (data.averages.length > 1) return true;
+        if (sockets === 1 || data.averages.some(cpu => cpu.id !== null)) return false;
+        return sensorCount > 1;
+    }
+
+    // 每路獨立一行, 只對平均頻率播放單值動畫
+    function renderCpuFrequencies(field, value) {
+        const sample = cpuFrequencies(value);
+        const multiCpu = hasMultipleCpus(field, 0, sample);
+        const context = numericContext(field, multiCpu ? 'packages' : 'average');
+        const format = mhz => mhz ? `${mhz} MHz` : metrics.cpuFreq.render(null);
+        return sample.averages.map(({id, mhz, min, max}) => {
+            const label = multiCpu && id !== null ? `CPU ${id} 平均` : 'CPU平均';
+            const key = id === null ? 'node' : `package:${id}`;
+            const average = renderNumericValue(field, key, metrics.cpuFreq.sample(mhz), context);
+            return `${label}: ${average} | 最小: ${format(min)} | 最大: ${format(max)}`;
+        }).join('<br>');
+    }
+
     // 靜態及動畫共用採樣值與配色, 靜態輸出不讀寫動畫狀態
     function metric(unit, classify) {
         function sample(text) {
@@ -1833,7 +1930,7 @@ cat >> "$pvemanagerlib" << 'EOF'
     const glyphWidth = glyph => !glyph ? 0 : glyph === '.' ? 0.5 : glyph === '-' ? 0.6 : 1;
 
     // 同一組讀數共用節點, 可見性及採樣時間, 避免逐核心查詢 Widget
-    function numericContext(field, batch = false) {
+    function numericContext(field, group) {
         const panel = field?.up?.('pveNodeStatus');
         const node = panel?.pveSelNode?.data?.node;
         if (!panel || !node || field.destroyed || field.destroying ||
@@ -1842,19 +1939,21 @@ cat >> "$pvemanagerlib" << 'EOF'
             return null;
         }
         let state = numericStates.get(field);
-        if (!state || state.panel !== panel || state.node !== node) {
-            state = {panel, node, metrics: new Map()};
+
+        // 切換顯示範圍時重建基準, 每次只保留本輪仍在顯示的封裝或感測器
+        if (!state || state.panel !== panel || state.node !== node || state.group !== group) {
+            state = {panel, node, group, metrics: new Map()};
             numericStates.set(field, state);
         }
         const previous = state.metrics;
-        if (batch) state.metrics = new Map();
+        if (group) state.metrics = new Map();
         const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-        return {previous, metrics: state.metrics, now: performance.now(), reduced};
+        return {previous, metrics: state.metrics, now: performance.now(), reduced, syncWidth: group === 'batch'};
     }
 
     // 每次刷新只保留本輪顯示的指標, 停轉或消失後再出現的讀數從靜態開始
     function numericBatch(field) {
-        const batch = numericContext(field, true);
+        const batch = numericContext(field, 'batch');
         return (metric, key, text) => batch
             ? renderNumericValue(field, key, metric.sample(text), batch)
             : metric.render(text);
@@ -1886,7 +1985,7 @@ cat >> "$pvemanagerlib" << 'EOF'
     }
 
     // 共用數值渲染函式, 支援靜態渲染及逐位過渡動畫
-    function renderNumericValue(field, key, {value, text, unit = '', color, animate = true}, batch) {
+    function renderNumericValue(field, key, {value, text, unit = '', color, animate = true}, frame) {
         const current = {
             value: Number.isFinite(value) ? value : null,
             text: String(text ?? '--'), unit: String(unit),
@@ -1903,7 +2002,7 @@ cat >> "$pvemanagerlib" << 'EOF'
         const cell = (before, after, delay, body, animated = false) => {
             const w0 = glyphWidth(before), w1 = glyphWidth(after);
             const sizing = `--pms-width-from:${w0}ch;--pms-width-to:${w1}ch;--pms-delay:${delay}ms`;
-            const widthClass = batch ? ' pms-number-width pms-number-sync' : ' pms-number-width';
+            const widthClass = frame?.syncWidth ? ' pms-number-width pms-number-sync' : ' pms-number-width';
             return `<span class="pms-number-cell${animated && w0 !== w1 ? widthClass : ''}" style="${sizing}">${body}</span>`;
         };
         const wrap = (body, vars) => `<span class="pms-number" style="${vars}" role="img" aria-label="${encode(current.text + current.unit)}"><span class="pms-number-track" aria-hidden="true">${body}</span></span>`;
@@ -1913,7 +2012,7 @@ cat >> "$pvemanagerlib" << 'EOF'
         if (!animate) return steady();
 
         // 背景頁面, 未知初始狀態, 快速重入與長時間離開後, 直接顯示新值
-        const context = batch || numericContext(field);
+        const context = frame === undefined ? numericContext(field) : frame;
         if (!context) return steady();
         const {now, metrics, reduced} = context;
         const previous = context.previous.get(key);
@@ -1924,7 +2023,7 @@ cat >> "$pvemanagerlib" << 'EOF'
         // 批次渲染時僅為需要過渡的讀數建立逐位元素
         if (!previous || reduced || now - previous.at > 10000 || now < previous.end ||
             previous.unit !== current.unit || !supported(previous.text) ||
-            (previous.text === current.text && previous.color === current.color)) return batch ? plain() : steady();
+            (previous.text === current.text && previous.color === current.color)) return context.syncWidth ? plain() : steady();
 
         // 方向由數值決定, 不比較個別數位; 無效值恢復固定向上, 失效固定向下
         const up = previous.value === null ? true : current.value === null ? false : current.value >= previous.value;
@@ -1949,7 +2048,8 @@ cat >> "$pvemanagerlib" << 'EOF'
     }
 
     window.PVEManagerStatus = {
-        metrics, colorizeCpuMode, colorizeStatus, statusStyle, renderPercentBar, renderNumericValue, numericBatch
+        metrics, cpuFrequencies, hasMultipleCpus, renderCpuFrequencies, colorizeCpuMode, colorizeStatus, statusStyle,
+        renderPercentBar, renderNumericValue, numericBatch
     };
 })();
 EOF
@@ -2157,8 +2257,15 @@ calculate_height_increase() {
     total_lines=$((total_lines + 1))
     module_count=$((module_count + 1))
 
-    # itemId:cpufreq(CPU频率): 固定1行
-    total_lines=$((total_lines + 1))
+    # itemId:cpufreq(CPU频率): 每个物理 CPU 占1行, 至少保留1行
+    # 同时统计 corefreq 使用的逻辑 CPU 数量, 避免重复读取 /proc/cpuinfo
+    local thread_count package_count
+    read -r thread_count package_count < <(awk -F: '
+        /^processor[[:blank:]]*:/ { threads++ }
+        /^physical id[[:blank:]]*:/ && $2 ~ /^[[:blank:]]*[0-9]+[[:blank:]]*$/ { packages[$2 + 0] = 1; mapped++ }
+        END { print threads + 0, (mapped == threads ? length(packages) : 0) }
+    ' /proc/cpuinfo)
+    total_lines=$((total_lines + (package_count > 0 ? package_count : 1)))
     module_count=$((module_count + 1))
 
     # itemId:sensors(传感器): 主信息固定1行
@@ -2180,8 +2287,6 @@ calculate_height_increase() {
 
     # itemId:corefreq(核心频率): 无固定行
     module_count=$((module_count + 1))
-    # 根据 /proc/cpuinfo 输出的线程数量计算额外行数
-    local thread_count=$(grep -c ^processor /proc/cpuinfo)
     if [ "$thread_count" -gt 0 ]; then
         local core_freq_lines=$(((thread_count + 4 - 1) / 4))
         total_lines=$((total_lines + core_freq_lines))
