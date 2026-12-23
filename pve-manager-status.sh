@@ -563,10 +563,11 @@ cat > "$tmpf2" << 'EOF'
             title: gettext('传感器'),
             textField: 'sensors',
             renderer: function(value) {
-                const {cpuTemp, gpuTemp, acpiTemp, pchTemp, fanRpm} = PVEManagerStatus.metrics;
+                const {cpuTemp, gpuTemp, acpiTemp, pchTemp} = PVEManagerStatus.metrics;
                 const animate = PVEManagerStatus.numericBatch(this);
-                if (typeof value !== 'string' || !value) return '';
-                value = value.replace(/Â/g, '').replace(/\r\n/g, '\n');
+
+                // 缺少整份感測器資料時仍保留風扇欄位
+                value = typeof value === 'string' ? value.replace(/Â/g, '').replace(/\r\n/g, '\n') : '';
                 const blocks = value.split(/(?:^|\n)(?:[ \t]*\n)+/);
                 const sensorData = {
                     cpu: [],
@@ -577,8 +578,7 @@ cat > "$tmpf2" << 'EOF'
                         cpu: [],
                         motherboard: [],
                         pump: [],
-                        system: [],
-                        hasReadings: false
+                        system: []
                     }
                 };
 
@@ -628,9 +628,9 @@ cat > "$tmpf2" << 'EOF'
                         const fans = sensorData.fans;
                         for (const fan of block.matchAll(/^([^:\n]+):[ \t]*(\d+)[ \t]+RPM\b/gm)) {
                             const label = fan[1].toLowerCase();
-                            const rpm = reading(chip, fan[1], fan[2]);
-                            fans.hasReadings = true;
-                            if (Number(rpm.text) === 0) continue;
+                            const speed = Number(fan[2]);
+                            const rpm = reading(chip, fan[1], String(speed));
+                            if (!Number.isSafeInteger(speed) || speed <= 0) continue;
 
                             if (label.includes('pump') || label.includes('opt')) {
                                 fans.pump.push(rpm);
@@ -659,7 +659,6 @@ cat > "$tmpf2" << 'EOF'
                 const render = metric => ({key, text}) => counts.get(key) === 1
                     ? animate(metric, key, text) : metric.render(text);
                 const renderCpuTemp = render(cpuTemp);
-                const renderFan = render(fanRpm);
 
                 // 依當前節點的拓撲顯示 CPU 編號, 避免個別感測器缺失時改名
                 const multiCpu = PVEManagerStatus.hasMultipleCpus(this, cpuData.length);
@@ -680,30 +679,9 @@ cat > "$tmpf2" << 'EOF'
                 if (pchTemps.length > 0) {
                     mainItems.push(`PCH: ${pchTemps.map(render(pchTemp)).join(', ')}`);
                 }
-                const fanItems = [];
-                if (fans.cpu.length > 0) {
-                    fanItems.push(`CPU-${fans.cpu.map(renderFan).join(', ')}`);
-                }
-                if (fans.motherboard.length > 0) {
-                    fanItems.push(`主板-${fans.motherboard.map(renderFan).join(', ')}`);
-                }
-                if (fans.pump.length > 0) {
-                    fanItems.push(`水冷-${fans.pump.map(renderFan).join(', ')}`);
-                }
-                if (fans.system.length > 0) {
-                    const prefix = fans.cpu.length > 0 || fans.pump.length > 0 ? '系统-' : '';
-                    fanItems.push(prefix + fans.system.map(renderFan).join(', '));
-                }
-                if (fanItems.length > 0) {
-                    mainItems.push(`风扇: ${fanItems.join(', ')}`);
-                } else if (fans.hasReadings) {
-                    mainItems.push('风扇: 停转');
-                }
+                mainItems.push(`风扇: ${animate.fans(fans, counts)}`);
 
-                const lines = [];
-                if (mainItems.length > 0) {
-                    lines.push(mainItems.join(' | '));
-                }
+                const lines = [mainItems.join(' | ')];
                 for (const cpu of cpuData) {
                     if (cpu.cores.length <= 1) continue;
                     for (let i = 0; i < cpu.cores.length; i += 4) {
@@ -1686,11 +1664,13 @@ cat >> "$pvemanagerlib" << 'EOF'
             font-variant-numeric: tabular-nums;
             white-space: nowrap;
         }
+        .pms-number-track, .pms-fan-label {
+            --pms-ease: cubic-bezier(.22,.75,.25,1);
+        }
         .pms-number-track {
             display: inline-flex;
             align-items: baseline;
             vertical-align: baseline;
-            --pms-ease: cubic-bezier(.22,.75,.25,1);
         }
         .pms-number-cell {
             display: inline-grid;
@@ -1755,8 +1735,37 @@ cat >> "$pvemanagerlib" << 'EOF'
             from { opacity: 0; }
             to { opacity: 1; }
         }
+
+        /* 按實際內容寬度同步伸縮, 不假設不同字型的單位及分隔符等寬 */
+        .pms-fan-in, .pms-fan-out {
+            display: inline-grid;
+            grid-template-columns: minmax(0, 1fr);
+            vertical-align: baseline;
+            animation: pms-fan-width var(--pms-duration) ease-in-out both;
+        }
+        .pms-fan-out {
+            animation-direction: reverse;
+            pointer-events: none;
+            user-select: none;
+        }
+        .pms-fan-in > span, .pms-fan-out > span {
+            min-width: 0;
+            overflow: clip;
+            white-space: pre;
+        }
+        .pms-fan-in .pms-fan-label {
+            animation: pms-number-fade-in var(--pms-duration) var(--pms-ease) var(--pms-delay) both;
+        }
+        .pms-fan-out .pms-fan-label {
+            animation: pms-number-fade-out var(--pms-duration) var(--pms-ease) both;
+        }
+        @keyframes pms-fan-width {
+            from { grid-template-columns: minmax(0, 0fr); }
+            to { grid-template-columns: minmax(0, 1fr); }
+        }
         @media (prefers-reduced-motion: reduce) {
-            .pms-number-track * { animation: none !important; }
+            .pms-number-track *, .pms-fan-in, .pms-fan-label { animation: none !important; }
+            .pms-fan-out { display: none !important; }
             .pms-number-old { visibility: hidden !important; }
         }
     `;
@@ -1951,12 +1960,120 @@ cat >> "$pvemanagerlib" << 'EOF'
         return {previous, metrics: state.metrics, now: performance.now(), reduced, syncWidth: group === 'batch'};
     }
 
-    // 每次刷新只保留本輪顯示的指標, 停轉或消失後再出現的讀數從靜態開始
+    // 同一批讀數共用採樣狀態, 風扇列表另保留一輪排列供進出動畫配對
     function numericBatch(field) {
         const batch = numericContext(field, 'batch');
-        return (metric, key, text) => batch
+        const render = (metric, key, text) => batch
             ? renderNumericValue(field, key, metric.sample(text), batch)
             : metric.render(text);
+        render.fans = (fans, counts) => renderFans(fans, counts, batch);
+        return render;
+    }
+
+    // 單值與列表共用動畫時效檢查, 避免重播未完成或過期的讀數
+    function canAnimate(frame, previous) {
+        return previous && !frame.reduced && frame.now >= previous.end && frame.now - previous.at <= 10000;
+    }
+
+    // 螢幕閱讀器只讀取目前值, 忽略軌道內的新舊字形
+    function numberTrack(label, body, style) {
+        return `<span class="pms-number" style="${style}" role="img" aria-label="${encode(label)}"><span class="pms-number-track" aria-hidden="true">${body}</span></span>`;
+    }
+
+    // 風扇進出時整段同步伸縮, 數字與單位依方向逐個滾入或滾出
+    function fanSegment(enter, prefix, sample, suffix = '') {
+        const label = value => value ? `<span class="pms-fan-label">${encode(value)}</span>` : '';
+        let body = '';
+        if (sample) {
+            const {color, unit, text} = sample;
+            const motion = enter ? 'pms-number-new' : 'pms-number-old';
+            const cells = [...text, unit].map((token, i) => {
+                const delay = (enter ? i : text.length - i) * stagger;
+                const width = token === unit ? 'max-content' : '1ch';
+                return `<span class="pms-number-cell" style="--pms-width-to:${width};--pms-delay:${delay}ms"><span class="pms-number-glyph ${motion}">${encode(token)}</span></span>`;
+            });
+            const style = `--pms-old-color:${colorVar(color)};--pms-new-color:${colorVar(color)};--pms-in:100%;--pms-out:100%`;
+            body = numberTrack(text + unit, cells.join(''), style);
+        }
+        const style = `--pms-duration:${duration}ms;--pms-delay:${3 * stagger}ms`;
+        const attrs = enter ? 'class="pms-fan-in"' : 'class="pms-fan-out" aria-hidden="true"';
+        return `<span ${attrs} style="${style}"><span>${label(prefix)}${body}${label(suffix)}</span></span>`;
+    }
+
+    // 依原有分類排列有效轉速, 沒有讀數時只顯示一個整組無效值
+    function renderFans(fans, counts, batch) {
+        const items = [];
+        function append(group, label) {
+            group.forEach(({key, text}, i) => {
+                items.push({key, text, prefix: i ? '' : label, unique: counts.get(key) === 1});
+            });
+        }
+        append(fans.cpu, 'CPU-');
+        append(fans.motherboard, '主板-');
+        append(fans.pump, '水冷-');
+        append(fans.system, fans.cpu.length || fans.pump.length ? '系统-' : '');
+        if (!items.length) items.push({key: 'no-rpm', text: null, prefix: '', unique: true});
+
+        const rpm = metrics.fanRpm;
+        if (!batch) return items.map(item => item.prefix + rpm.render(item.text)).join(', ');
+        const last = batch.previous.get('fans');
+        const row = {items, at: batch.now, end: batch.now};
+        batch.metrics.set('fans', row);
+        const active = canAnimate(batch, last);
+        const before = active ? last.items : [];
+
+        // 無效值只和第一個可見位置過渡, 其他讀數依晶片與標籤配對
+        const old = new Map(before.map(item => [item.key, item]));
+        const incoming = items.map((item, i) => {
+            const previous = i === 0 && (item.text === null || before[0]?.text === null)
+                ? before[0] : old.get(item.key);
+            return {previous, item};
+        });
+
+        // 以保留的通道對齊兩輪順序, 避免同時增減風扇時退場項目跳位
+        const positions = new Map(incoming.map(({previous}, i) => [previous, i]));
+        const pairs = [];
+        let cursor = 0;
+        for (const previous of before) {
+            const index = positions.get(previous);
+            if (index !== undefined) {
+                while (cursor <= index) pairs.push(incoming[cursor++]);
+            } else if (previous.unique && (counts.get(previous.key) || 0) <= 1) {
+                pairs.push({previous});
+            }
+        }
+        pairs.push(...incoming.slice(cursor));
+
+        // 第一個保留項目前的逗號隨左側讀數進出, 其餘逗號隨右側讀數進出
+        const anchor = pairs.findIndex(pair => pair.previous && pair.item);
+        return pairs.map(({previous, item}, i) => {
+            const fan = item || previous;
+            const first = item ? items[0] : before[0];
+            const leading = anchor < 0 ? fan !== first : i > anchor;
+            const prefix = leading ? ', ' : '';
+            const suffix = i < anchor ? ', ' : '';
+
+            // 進場讀數作為下一輪基準, 退場讀數只參與本輪動畫
+            if (!item || (active && !previous && item.unique)) {
+                const sample = rpm.sample(fan.text);
+                const end = batch.now + duration + fan.text.length * stagger;
+                row.end = Math.max(row.end, end);
+                if (item) batch.metrics.set(item.key, {...sample, at: batch.now, end});
+                return fanSegment(!!item, prefix + fan.prefix, sample, suffix);
+            }
+
+            // 分類名稱可能隨其他風扇進出而改變, 保留原通道的轉速歷史
+            let label = item.prefix;
+            if (previous && previous.prefix !== item.prefix) {
+                label = (previous.prefix ? fanSegment(false, previous.prefix) : '') +
+                    (item.prefix ? fanSegment(true, item.prefix) : '');
+            }
+            const value = item.unique
+                ? renderNumericValue(null, item.key, rpm.sample(item.text), batch, previous?.key ?? null)
+                : rpm.render(item.text);
+            row.end = Math.max(row.end, batch.metrics.get(item.key)?.end ?? batch.now);
+            return prefix + label + value + suffix;
+        }).join('');
     }
 
     function alignNumericGlyphs(oldText, newText) {
@@ -1985,7 +2102,8 @@ cat >> "$pvemanagerlib" << 'EOF'
     }
 
     // 共用數值渲染函式, 支援靜態渲染及逐位過渡動畫
-    function renderNumericValue(field, key, {value, text, unit = '', color, animate = true}, frame) {
+    // previousKey 可指定過渡起點, 新讀數始終存入當前 key
+    function renderNumericValue(field, key, {value, text, unit = '', color, animate = true}, frame, previousKey = key) {
         const current = {
             value: Number.isFinite(value) ? value : null,
             text: String(text ?? '--'), unit: String(unit),
@@ -2005,7 +2123,7 @@ cat >> "$pvemanagerlib" << 'EOF'
             const widthClass = frame?.syncWidth ? ' pms-number-width pms-number-sync' : ' pms-number-width';
             return `<span class="pms-number-cell${animated && w0 !== w1 ? widthClass : ''}" style="${sizing}">${body}</span>`;
         };
-        const wrap = (body, vars) => `<span class="pms-number" style="${vars}" role="img" aria-label="${encode(current.text + current.unit)}"><span class="pms-number-track" aria-hidden="true">${body}</span></span>`;
+        const wrap = (body, vars) => numberTrack(current.text + current.unit, body, vars);
         const steady = () => wrap([...current.text].map(c => cell(c, c, 0, glyph(c))).join('') +
             `<span class="pms-number-unit">${encode(current.unit)}</span>`, `color:${colorVar(current.color)}`);
 
@@ -2014,14 +2132,14 @@ cat >> "$pvemanagerlib" << 'EOF'
         // 背景頁面, 未知初始狀態, 快速重入與長時間離開後, 直接顯示新值
         const context = frame === undefined ? numericContext(field) : frame;
         if (!context) return steady();
-        const {now, metrics, reduced} = context;
-        const previous = context.previous.get(key);
+        const {now, metrics} = context;
+        const previous = context.previous.get(previousKey);
         current.at = now;
         current.end = now;
         metrics.set(key, current);
 
         // 批次渲染時僅為需要過渡的讀數建立逐位元素
-        if (!previous || reduced || now - previous.at > 10000 || now < previous.end ||
+        if (!canAnimate(context, previous) ||
             previous.unit !== current.unit || !supported(previous.text) ||
             (previous.text === current.text && previous.color === current.color)) return context.syncWidth ? plain() : steady();
 
